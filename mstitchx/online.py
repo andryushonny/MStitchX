@@ -142,6 +142,11 @@ class OnlineStitcher:
 
     def _add(self, frame) -> dict:
         img = frame.image().astype(np.float32)
+        if img.shape != (self.h, self.w):
+            # the frames are what they are (binning, ROI): their size wins over the session's
+            self.h, self.w = img.shape
+            if self.canvas is not None and not self.canvas.frames:
+                self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s)
         self.stage_of[frame.id] = np.asarray(frame.meta["xyz_um"][:2], float)
         if self.flat is not None and self.flat.shape == img.shape:
             img = img / np.maximum(self.flat, 0.05)
