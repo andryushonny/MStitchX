@@ -2,6 +2,8 @@
 
     mstitchx sim OUT [--area x0 y0 x1 y1] [--rows-step N] [--one-way] [--passes N] [--drop P]
     mstitchx run REC --out DIR [--matcher neural|neural-mnn|pc-gpu|pc] [--speed X] [--drop P]   replay -> stitch -> report
+        REC: a MStitchX recording, or a scan folder MControl already made (r000_c000.npy/.json ...; the
+        profile.json beside the frames, or --profile)
     mstitchx slice REC RUN --region x0 y0 x1 y1 --out DIR [--umpp S] [--every N]   the (x, y, t) volume
     mstitchx gpu                                     what the card is and what it does per frame (a quick benchmark)
     mstitchx serve                                   JSON lines on stdin/stdout: MControl's channel (protocol.py)
@@ -35,6 +37,8 @@ def main(argv=None):
     r.add_argument("--speed", type=float, default=0.0, help="times real time (0: as fast as it goes)")
     r.add_argument("--drop", type=float, default=0.0, help="extra share of frames lost on the way")
     r.add_argument("--no-canvas", action="store_true")
+    r.add_argument("--profile", type=Path, default=None, help="for a MControl scan without profile.json beside it")
+    r.add_argument("--sigma-um", type=float, default=None, help="how far the stage may be off (default: the profile's repeatability)")
     sl = sub.add_parser("slice", help="the scan as a volume (x, y, t): 2D surface + time")
     sl.add_argument("rec", type=Path)
     sl.add_argument("run", type=Path)
@@ -43,6 +47,14 @@ def main(argv=None):
     sl.add_argument("--every", type=int, default=1)
     sl.add_argument("--out", type=Path, required=True)
     sub.add_parser("gpu", help="the card and a quick benchmark")
+    tm = sub.add_parser("to-mcontrol", help="a recording written as a MControl scan folder (for MStitch)")
+    tm.add_argument("rec", type=Path)
+    tm.add_argument("out", type=Path)
+    cp = sub.add_parser("compare", help="MStitch and MStitchX against the truth of a simulated recording")
+    cp.add_argument("rec", type=Path)
+    cp.add_argument("--scan", type=Path, help="the folder made by to-mcontrol")
+    cp.add_argument("--mstitch", type=Path, help="MStitch's map folder (poses.csv)")
+    cp.add_argument("--mstitchx", type=Path, nargs="*", default=[], help="MStitchX run folders (poses.json)")
     b = sub.add_parser("budget", help="what a continuous row asks of the hardware")
     b.add_argument("--fov", type=float, nargs=2, required=True, help="field of view, um")
     b.add_argument("--umpp", type=float, required=True)
@@ -62,7 +74,9 @@ def main(argv=None):
         from .match import get
         from .online import OnlineStitcher
         from .record import Recording
-        rec = Recording.open(a.rec)
+        rec = Recording.open(a.rec, a.profile, a.sigma_um)
+        print(f"{len(rec.frames)} frames, {rec.session['camera']['w']} x {rec.session['camera']['h']} px, "
+              f"{rec.session['camera']['um_per_px']:.4f} um/px")
         try:
             matcher = get(a.matcher)
         except Exception as e:
@@ -94,6 +108,14 @@ def main(argv=None):
     elif a.cmd == "slice":
         from .slice import build
         print(json.dumps(build(a.rec, a.run, a.region, a.umpp, a.every, a.out), indent=1))
+    elif a.cmd == "to-mcontrol":
+        from .compare import to_mcontrol
+        print(to_mcontrol(a.rec, a.out))
+    elif a.cmd == "compare":
+        from .compare import compare, table
+        rows = compare(a.rec, a.scan, a.mstitch, [(f"MStitchX {p.name}", p) for p in a.mstitchx])
+        print(table(rows))
+        print(json.dumps(rows, indent=1))
     elif a.cmd == "gpu":
         from .gpu.bench import main as gmain
         gmain()

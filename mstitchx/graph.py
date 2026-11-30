@@ -114,7 +114,7 @@ class PoseGraph:
         return np.array([(w - 1) / 2, (h - 1) / 2])
 
     # --- solving
-    def solve(self, iters: int = 8):
+    def solve(self, iters: int = 8, _depth: int = 0):
         N = len(self.nodes)
         if N == 0:
             return {}
@@ -256,11 +256,36 @@ class PoseGraph:
                 e.d, e.alt_d, e.state, e.why = e.alt_d.copy(), e.d.copy(), "ok", "settled by its neighbours (the other candidate)"
             elif d1 < d2 and d2 > 3 * max(0.2, d1):
                 e.state, e.why = "ok", "settled by its neighbours"
+        # frames the pictures put far from where the stage says, held by one or two pairs only: a pair matched on
+        # the wrong period of a repeated structure (or on noise) carries the frame with it, and nothing contradicts
+        # it. The stage's own scatter is measured from all frames (robustly); a frame more than 6 of it (and 1 um)
+        # away, resting on <= 2 pairs, loses them (it then hangs on the stage, flagged, until something better)
+        dev = np.array([n.x - n.s - self.B[:, 0] * (n.approach[0] < 0) - self.B[:, 1] * (n.approach[1] < 0) for n in self.nodes])
+        dn = np.hypot(*dev.T)
+        sig_hat = max(float(np.median(dn)) / 1.1774, 0.1)
+        lim = max(6 * sig_hat, 1.0)
+        deg = np.zeros(N, int)
+        for e in self.edges:
+            if e.state == "ok":
+                deg[e.a] += 1
+                deg[e.b] += 1
+        cut = 0
+        if _depth < 3:
+            for k in np.flatnonzero((dn > lim) & (deg <= 2) & (deg > 0)):
+                for e in self.edges:
+                    if e.state == "ok" and k in (e.a, e.b):
+                        e.state = "rejected"
+                        e.why = f"stage: frame {self.nodes[k].key} would sit {dn[k]:.2f} um from where the stage put it (its scatter {sig_hat:.2f} um)"
+                        cut += 1
+            if cut:
+                return self.solve(iters, _depth + 1)
         s_px = float(np.sqrt(abs(np.linalg.det(self.M))))
         self.stats = {"frames": N, "pairs": len(self.edges), "pairs_used": E - rej, "rejected": rej,
                       "doubtful": sum(e.state == "doubtful" for e in self.edges),
                       "backlash_um": self.B[:, 0].round(4).tolist(),
                       "backlash_um_by_axis": {"x": self.B[:, 0].round(4).tolist(), "y": self.B[:, 1].round(4).tolist()},
+                      "stage_scatter_um": round(sig_hat, 4),
+                      "rejected_by_stage": sum(e.why.startswith("stage:") for e in self.edges),
                       "tracks": T, "track_obs": int(len(ot)),
                       "track_sigma_px": round(sig_t / s_px, 4) if T else None,
                       "track_frames_mean": round(len(ot) / T, 2) if T else None,

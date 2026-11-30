@@ -37,7 +37,9 @@ def verdict(name, d, cov, n_ref, spread, alt_ncc, alt_d, npx, min_ncc, max_sprea
     chance = float(np.sqrt(4.0 / max(npx, 1)))
     z = n_ref / chance
     strong = n_ref >= min_ncc
-    faint = z >= z_min and n_ref >= 2.0 * max(alt_ncc, 0.0) and n_ref >= 0.02
+    # over faint substrate also: measured to half a pixel or better (Gauss-Newton wanders on noise)
+    faint = (z >= z_min and n_ref >= 2.0 * max(alt_ncc, 0.0) and n_ref >= 0.02
+             and float(np.sqrt(np.trace(cov))) <= 0.5)
     why = []
     if not (strong or faint):
         why.append(f"ncc {n_ref:.3f}: under {min_ncc} and only {z:.1f} sigma above chance")
@@ -52,6 +54,16 @@ def verdict(name, d, cov, n_ref, spread, alt_ncc, alt_d, npx, min_ncc, max_sprea
     return Match(np.asarray(d, float), cov, float(n_ref), bool((strong or faint) and spread <= max_spread),
                  alt_ncc=float(alt_ncc), alt_d=None if alt_d is None else np.asarray(alt_d, float),
                  spread_px=float(spread), n_px=int(npx), method=name, why="; ".join(why), diag=diag)
+
+
+def not_fixed(cands, prior, near_px=2.0, far_px=6.0):
+    """drop candidates at (almost) zero shift when the stage says the frames are well apart: what the optics put
+    in every frame at the same pixel (dust, vignetting left over by the flat field) correlates there, and over
+    faint substrate that peak can beat the true one"""
+    prior = np.asarray(prior, float)
+    if np.hypot(*prior) <= far_px:
+        return cands
+    return [c for c in cands if np.hypot(*np.asarray(c, float)) > near_px]
 
 
 class Matcher:

@@ -33,6 +33,9 @@ mstitchx sim rec --area 0 0 160 50            # a simulated snake scan with its 
 mstitchx run rec --out out                    # replay -> stitch (neural, on the card) -> panorama + report
 mstitchx slice rec out --region 20 0 80 40 --out xyt   # the scan as a volume (x, y, t)
 python -m mstitchx.bench rec neural pc-gpu pc # the same recording through several matchers
+mstitchx run C:\...\scans\<selection> --out out   # a scan MControl already made (r000_c000.npy + .json + profile.json)
+mstitchx to-mcontrol rec scan && python -m mstitch stitch scan --profile scan/profile.json --mode quality --out ms
+mstitchx compare rec --scan scan --mstitch ms --mstitchx out   # MStitch and MStitchX against the truth
 mstitchx budget --fov 57 43 --umpp 0.044 --exp-ms 20 --fps 30   # what a continuous row asks of the hardware
 ```
 

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import Match, Matcher, ncc_at, overlap_box, prepare, refine_lk, verdict
+from .base import Match, Matcher, ncc_at, not_fixed, overlap_box, prepare, refine_lk, verdict
 
 
 class PhaseCorr(Matcher):
@@ -59,6 +59,9 @@ class PhaseCorr(Matcher):
             cc[(np.abs(yy) <= 2) & (np.abs(xx) <= 2)] = -np.inf
         if not cands:
             return Match(prior, np.eye(2) * 1e6, -1, False, method=self.name, why="no peak")
+        cands = [r for r in cands if np.hypot(*(d0 + r)) > 2.0] if np.hypot(*prior) > 6.0 else cands
+        if not cands:
+            return Match(prior, np.eye(2) * 1e6, -1, False, method=self.name, why="only the optics' own pattern")
         scored = []
         for r in cands:
             d = d0 + r

@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from ..match.base import Match, verdict
+from ..match.base import Match, not_fixed, verdict
 from . import budget, device, info, setup
 from .measure import lk, ncc_int, ncc_many, patch_lk, phase_corr, quarters, templates
 from .store import FrameStore
@@ -121,6 +121,7 @@ class GpuMatcher:
                 rad.append(j[4])
         tp = self._tick("vote", tp)
         cands = phase_corr(As, Bs, d0s, rad, peaks=self.peaks, power=self.power)
+        cands = [None if c is None else np.array(not_fixed(list(c), priors[i])).reshape(-1, 2) for i, c in enumerate(cands)]
         tp = self._tick("phase correlation", tp)
         best, alts, npxs = self._candidates(As, Bs, cands, found)
         tp = self._tick("NCC of candidates", tp)
@@ -134,6 +135,7 @@ class GpuMatcher:
             nf = [None] * len(sub)
             c2 = phase_corr([As[k] for k in retry], [Bs[k] for k in retry], [np.round(priors[k]) for k in retry],
                             [jobs[k][4] for k in retry], peaks=self.peaks, power=self.power)
+            c2 = [None if c is None else np.array(not_fixed(list(c), priors[retry[j]])).reshape(-1, 2) for j, c in enumerate(c2)]
             b2, a2, n2 = self._candidates([As[k] for k in retry], [Bs[k] for k in retry], c2, nf)
             o2 = self._measure(sub, [As[k] for k in retry], [Bs[k] for k in retry], [priors[k] for k in retry], nf,
                                [None] * len(sub), b2, a2, n2, chain=False)

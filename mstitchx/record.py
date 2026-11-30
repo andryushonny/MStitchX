@@ -114,8 +114,10 @@ class Recording:
     events: list = field(default_factory=list)
 
     @classmethod
-    def open(cls, folder) -> "Recording":
+    def open(cls, folder, profile=None, sigma_um: float | None = None) -> "Recording":
         folder = Path(folder)
+        if not (folder / "session.json").exists() and any(folder.glob("r*_c*.json")):
+            return cls.from_mcontrol(folder, profile, sigma_um)
         ses = json.loads((folder / "session.json").read_text())
 
         def lines(name):
@@ -123,6 +125,62 @@ class Recording:
             return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
         fr = [Frame(m["id"], m, path=folder / "frames" / f"{int(m['id']):07d}.npy") for m in lines("frames.jsonl")]
         return cls(folder, ses, fr, lines("telemetry.jsonl"), lines("events.jsonl"))
+
+    @classmethod
+    def from_mcontrol(cls, folder, profile=None, sigma_um: float | None = None) -> "Recording":
+        """A scan MControl already made (any version, MStitch or MStitchX): its folder of r<row>_c<col>.npy +
+        .json frames, read as a recording, nothing copied. The camera's matrix from the profile.json MControl
+        wrote beside the frames for MStitch (or `profile`: an MStitch / MControl profile with "m", px per um);
+        frames in the order they were taken; each row's direction from the frames' own positions when the scan
+        is older than the direction field."""
+        import re
+        folder = Path(folder)
+        prof_path = Path(profile) if profile else next((p for p in (folder / "profile.json", folder.parent / "profile.json")
+                                                        if p.exists()), None)
+        if prof_path is None:
+            raise FileNotFoundError(f"{folder}: no profile.json beside the frames: give the objective's profile "
+                                    f"(--profile path/to/profile.json, with its \"m\")")
+        prof = json.loads(Path(prof_path).read_text())
+        m = np.asarray(prof["m"], float).reshape(2, 2)          # px per um
+        frames = []
+        for jp in sorted(folder.glob("r*_c*.json")):
+            mt = re.match(r"r(\d+)_c(\d+)$", jp.stem)
+            npy = jp.with_suffix(".npy")
+            if not mt or not npy.exists():
+                continue
+            meta = json.loads(jp.read_text())
+            j, i = int(mt.group(1)), int(mt.group(2))
+            meta.setdefault("row", j)
+            meta.setdefault("col", i)
+            meta["id"] = j * 100_000 + i
+            frames.append(Frame(meta["id"], meta, path=npy))
+        if not frames:
+            raise FileNotFoundError(f"{folder}: no frames (r*_c*.npy + .json)")
+        z = frames[0].meta.get("undistorted_zoom")
+        if profile and z:                                        # frames zoomed when saved: m as MControl gives it
+            m = m / float(z)
+        M = np.linalg.inv(m)                                     # px offset -> stage um
+        # the order they were taken: the camera's own times, else row by row
+        frames.sort(key=lambda f: (f.meta.get("t_exp_start") or 0, f.meta["row"], f.meta["col"]))
+        # rows' directions (scans before MControl 0.10 do not say): x along the row in the order of taking
+        rows: dict = {}
+        for f in frames:
+            rows.setdefault(f.meta["row"], []).append(f)
+        for fs in rows.values():
+            if "dir" not in fs[0].meta:
+                xs = [f.meta["xyz_um"][0] for f in fs]
+                d = -1 if len(xs) > 1 and xs[-1] < xs[0] else 1
+                for f in fs:
+                    f.meta["dir"] = d
+        h, w = (int(frames[0].meta.get("h", 0)), int(frames[0].meta.get("w", 0)))
+        if not (h and w):
+            h, w = np.load(frames[0].path, mmap_mode="r").shape[:2]
+        sig = float(sigma_um or prof.get("repeatability_um") or 5.0)
+        session = {"camera": {"w": w, "h": h, "um_per_px": float(np.sqrt(abs(np.linalg.det(M)))), "matrix": M.tolist()},
+                   "stage": {"reported_sigma_um": sig, "encoder": False, "motor_um": 1 / 0.18, "backlash_max_um": 5.0,
+                             "latency_ms": 150.0},
+                   "source": "mcontrol-scan", "folder": str(folder), "profile": str(prof_path)}
+        return cls(folder, session, frames, [], [])
 
     def replay(self, speed: float = 0.0, drop: float = 0.0, seed: int = 0):
         """Frames in order, as a live stream would bring them: speed 0 as fast as they can be taken, else that
