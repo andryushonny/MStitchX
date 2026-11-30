@@ -136,7 +136,7 @@ def _sample_box(A, x0, y0, x1, y1, d):
     return a, ok
 
 
-def lk(As, Bs, ds, boxes=None, iters=30, tol=1e-4, inset=4, chunk_px=6e6):
+def lk(As, Bs, ds, boxes=None, iters=20, tol=5e-4, inset=4, chunk_px=8e6):
     """Translation by inverse-compositional Gauss-Newton for many pairs at once:
     min sum (A(u + d) - B(u))^2 over B's box (the overlap at d unless given). As `match.base.refine_lk`.
     Returns d [P, 2], cov [P, 2, 2] (px^2), rms [P], pixels used [P] (numpy)."""
@@ -165,6 +165,8 @@ def lk(As, Bs, ds, boxes=None, iters=30, tol=1e-4, inset=4, chunk_px=6e6):
 
 
 def _lk_batch(part, As, Bs, d_out, cov_out, rms_out, used_out, hb, wb, iters, tol):
+    """one batch: B's box, gradient and normal matrix packed once; per iteration one grid_sample of A and five
+    sums (the brightness offset taken out analytically: no second pass)"""
     torch, F = _torch()
     n = len(part)
     dev = As[part[0][0]].device
@@ -172,75 +174,99 @@ def _lk_batch(part, As, Bs, d_out, cov_out, rms_out, used_out, hb, wb, iters, to
     Bp = torch.zeros((n, hb, wb), device=dev)
     gx = torch.zeros((n, hb, wb), device=dev)
     gy = torch.zeros((n, hb, wb), device=dev)
-    m0 = torch.zeros((n, hb, wb), dtype=torch.bool, device=dev)
-    u0 = torch.zeros((n, 1, wb), device=dev, dtype=torch.float64)
-    v0 = torch.zeros((n, hb, 1), device=dev, dtype=torch.float64)
+    m0 = torch.zeros((n, hb, wb), device=dev)
+    u0 = torch.zeros((n, wb), device=dev, dtype=torch.float64)
+    v0 = torch.zeros((n, hb), device=dev, dtype=torch.float64)
+    wid = torch.zeros(n, device=dev)
+    hei = torch.zeros(n, device=dev)
     for i, (p, (x0, y0, x1, y1)) in enumerate(part):
         Bb = Bs[p][y0:y1, x0:x1]
         h, w = Bb.shape
+        wid[i], hei[i] = w, h
         Bp[i, :h, :w] = Bb
         g_y, g_x = torch.gradient(Bb)          # as np.gradient: central inside, one-sided at the edges
         gx[i, :h, :w] = g_x
         gy[i, :h, :w] = g_y
-        m0[i, :h, :w] = True
-        u0[i, 0, :] = torch.arange(x0, x0 + wb, device=dev, dtype=torch.float64)
-        v0[i, :, 0] = torch.arange(y0, y0 + hb, device=dev, dtype=torch.float64)
+        m0[i, :h, :w] = 1.0
+        u0[i] = torch.arange(x0, x0 + wb, device=dev, dtype=torch.float64)
+        v0[i] = torch.arange(y0, y0 + hb, device=dev, dtype=torch.float64)
     Ast = torch.stack([As[p] for p, _ in part])[:, None]
     d = torch.tensor(np.array([d_out[p] for p, _ in part]), device=dev, dtype=torch.float64)
+    # the grid without the shift, normalised once (float64 -> float32: ~1e-4 px)
+    gxn = (2 * u0 / (W - 1) - 1)
+    gyn = (2 * v0 / (H - 1) - 1)
+    base = torch.stack([gxn[:, None, :].expand(-1, hb, -1), gyn[:, :, None].expand(-1, -1, wb)], -1).float()
+    sc = torch.tensor([2.0 / (W - 1), 2.0 / (H - 1)], device=dev, dtype=torch.float64)
+    gx, gy = gx * m0, gy * m0
+    # the normal matrix over the whole box, once: it holds as long as the box stays inside A (it does, but for
+    # a step of more than the inset)
+    c0 = m0.sum((1, 2)).double()
+    sgx0, sgy0 = gx.sum((1, 2)).double(), gy.sum((1, 2)).double()
+    h110 = (gx * gx).sum((1, 2)).double()
+    h120 = (gx * gy).sum((1, 2)).double()
+    h220 = (gy * gy).sum((1, 2)).double()
+    colw = torch.arange(wb, device=dev)[None, :] < wid[:, None]
+    rowh = torch.arange(hb, device=dev)[None, :] < hei[:, None]
     active = torch.ones(n, dtype=torch.bool, device=dev)
     failed = torch.zeros(n, dtype=torch.bool, device=dev)
     Hm = torch.zeros((n, 2, 2), device=dev, dtype=torch.float64)
     s2 = torch.full((n,), math.inf, device=dev, dtype=torch.float64)
     cnt = torch.zeros(n, device=dev, dtype=torch.float64)
     for _ in range(iters):
-        x = u0 + d[:, 0, None, None]
-        y = v0 + d[:, 1, None, None]
-        ok = m0 & (x >= 0) & (x < W - 1) & (y >= 0) & (y < H - 1)
-        grid = torch.stack([(2 * x / (W - 1) - 1).float().expand(-1, hb, -1),
-                            (2 * y / (H - 1) - 1).float().expand(-1, -1, wb)], -1)
+        # inside A along x and y separately (a translation): the mask is an outer product
+        x = u0 + d[:, 0, None]
+        y = v0 + d[:, 1, None]
+        okxb = (x >= 0) & (x < W - 1)
+        okyb = (y >= 0) & (y < H - 1)
+        inside = bool(((okxb | ~colw).all(1) & (okyb | ~rowh).all(1)).all())
+        grid = base + (d * sc).float()[:, None, None, :]
         a = F.grid_sample(Ast, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[:, 0]
-        okf = ok.float()
-        c_ = okf.sum((1, 2)).double()
-        r = (a - Bp) * okf
-        r = (r - (r.sum((1, 2)) / c_.clamp(min=1).float())[:, None, None]) * okf
-        h11 = (gx * gx * okf).sum((1, 2)).double()
-        h12 = (gx * gy * okf).sum((1, 2)).double()
-        h22 = (gy * gy * okf).sum((1, 2)).double()
-        b1 = (gx * r).sum((1, 2)).double()
-        b2 = (gy * r).sum((1, 2)).double()
-        e2 = (r * r).sum((1, 2)).double()
+        if inside:
+            r = (a - Bp) * m0
+            c_, sgx, sgy, h11, h12, h22 = c0, sgx0, sgy0, h110, h120, h220
+        else:
+            okf = m0 * okxb.float()[:, None, :] * okyb.float()[:, :, None]
+            r = (a - Bp) * okf
+            c_ = okf.sum((1, 2)).double()
+            gxo, gyo = gx * okf, gy * okf
+            sgx, sgy = gxo.sum((1, 2)).double(), gyo.sum((1, 2)).double()
+            h11 = (gxo * gx).sum((1, 2)).double()
+            h12 = (gxo * gy).sum((1, 2)).double()
+            h22 = (gyo * gy).sum((1, 2)).double()
+        sr = r.sum((1, 2)).double()
+        mr = sr / c_.clamp(min=1)
+        b1 = (gx * r).sum((1, 2)).double() - mr * sgx
+        b2 = (gy * r).sum((1, 2)).double() - mr * sgy
+        e2 = (r * r).sum((1, 2)).double() - c_ * mr * mr
         H_ = torch.stack([torch.stack([h11, h12], -1), torch.stack([h12, h22], -1)], -2)
         det = h11 * h22 - h12 * h12
         tr = h11 + h22
-        # condition number of a symmetric 2x2: (l1 / l2)
         disc = torch.sqrt(torch.clamp(tr * tr / 4 - det, min=0))
         l1, l2 = tr / 2 + disc, tr / 2 - disc
         bad = (c_ < 64) | (l2 <= 0) | (l1 / l2.clamp(min=1e-300) > 1e8)
         failed |= active & bad
         act = active & ~bad
-        step = torch.zeros((n, 2), device=dev, dtype=torch.float64)
         sx = (h22 * b1 - h12 * b2) / det.clamp(min=1e-300)
         sy = (h11 * b2 - h12 * b1) / det.clamp(min=1e-300)
-        step[act] = torch.stack([sx, sy], -1)[act]
+        step = torch.where(act[:, None], torch.stack([sx, sy], -1), torch.zeros_like(d))
         d = d - step
-        Hm[act] = H_[act]
-        s2[act] = (e2 / c_.clamp(min=1))[act]
-        cnt[act] = c_[act]
+        Hm = torch.where(act[:, None, None], H_, Hm)
+        s2 = torch.where(act, e2 / c_.clamp(min=1), s2)
+        cnt = torch.where(act, c_, cnt)
         active = act & (step.norm(dim=1) >= tol)
         if not bool(active.any()):
             break
     d_np, H_np, s2_np, c_np, f_np = d.cpu().numpy(), Hm.cpu().numpy(), s2.cpu().numpy(), cnt.cpu().numpy(), failed.cpu().numpy()
     for i, (p, _) in enumerate(part):
         used_out[p] = int(c_np[i])
-        if f_np[i]:
-            d_out[p] = d_np[i]
-            continue
         d_out[p] = d_np[i]
+        if f_np[i]:
+            continue
         cov_out[p] = s2_np[i] * np.linalg.inv(H_np[i]) * 9.0
-        rms_out[p] = math.sqrt(s2_np[i])
+        rms_out[p] = math.sqrt(max(s2_np[i], 0.0))
 
 
-def quarters(As, Bs, ds, iters=10):
+def quarters(As, Bs, ds, iters=6):
     """the refinement on four independent quarters of each overlap: the largest disagreement with d (px), per pair"""
     probs, owner = [], []
     for p, (A, B, d) in enumerate(zip(As, Bs, ds)):

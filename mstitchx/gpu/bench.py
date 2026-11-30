@@ -62,10 +62,16 @@ def main(pairs=8, frames_interval_s=0.25):
     res = m.match_many(jobs)
     sync()
     t_pairs = time.perf_counter() - t
+    m.profile = {}
+    m.match_many(jobs)                     # again, step by step (the card waited for after each step)
+    prof, m.profile = m.profile, None
     err = [float(np.hypot(*(r[2].d - shifts[k]))) for k, r in enumerate(res)]
     print(f"per frame (upload, band-pass{', XFeat' if m.neural else ''}): {t_frame * 1000:.1f} ms")
     print(f"{pairs} pairs at once ({'LighterGlue + ' if m.neural else ''}phase correlation + Gauss-Newton + quarters): "
           f"{t_pairs * 1000:.1f} ms, {t_pairs / pairs * 1000:.1f} ms per pair")
+    print("step by step:")
+    for k, v in prof.items():
+        print(f"  {k:34s} {v * 1000:8.1f} ms")
     print(f"shift error: median {np.median(err):.4f} px, max {np.max(err):.4f} px; accepted {sum(r[2].ok for r in res)}/{pairs}")
     for dt in (0.1, 0.25, 0.5):
         print(f"a frame every {dt:.2f} s: {m.pairs_budget(dt, 2)} partners per frame fit")

@@ -30,7 +30,7 @@ from .store import FrameStore
 
 class GpuMatcher:
     def __init__(self, neural: bool = True, mode: str = "lighterglue", dev=None, tracks: bool = True,
-                 top_k: int = 2048, peaks: int = 6, power: float = 0.7, min_ncc: float = 0.3, max_spread: float = 0.5,
+                 top_k: int = 1024, peaks: int = 6, power: float = 0.7, min_ncc: float = 0.3, max_spread: float = 0.5,
                  inlier_px: float = 1.5, min_inliers: int = 12, find_px: float = 4.0, patch_r: int = 10,
                  max_track_obs: int = 400, load=None, vram_share: float = 0.5):
         import torch
@@ -58,6 +58,17 @@ class GpuMatcher:
         self.t_frame = 0.03                  # s per frame (upload, features)
         self.stats = {"pairs": 0, "found_by_network": 0, "network_missed": 0, "track_obs": 0, "tracks": 0}
         self.info = info(self.dev)
+        self.profile = None                  # {step: seconds} when set to a dict (mstitchx gpu)
+
+    def _tick(self, name, t):
+        """with profiling on: wait for the card, add the time since t to the step, return now"""
+        if self.profile is None:
+            return t
+        if self.dev.type == "cuda":
+            self.torch.cuda.synchronize(self.dev)
+        now = time.perf_counter()
+        self.profile[name] = self.profile.get(name, 0.0) + now - t
+        return now
 
     # --- frames
     def add_frame(self, key, img: np.ndarray):
@@ -87,8 +98,10 @@ class GpuMatcher:
         priors = [np.asarray(j[3], float) for j in jobs]
         found = [None] * len(jobs)
         corr = [None] * len(jobs)
+        tp = self._tick("store", t0)
         if self.neural is not None:
             corr = self.neural.match([(j[0], j[1]) for j in jobs])
+            tp = self._tick("LighterGlue", tp)
             from .neural import vote
             for i, c in enumerate(corr):
                 if c is None:
@@ -106,9 +119,13 @@ class GpuMatcher:
             else:
                 d0s.append(np.round(priors[i]))
                 rad.append(j[4])
+        tp = self._tick("vote", tp)
         cands = phase_corr(As, Bs, d0s, rad, peaks=self.peaks, power=self.power)
+        tp = self._tick("phase correlation", tp)
         best, alts, npxs = self._candidates(As, Bs, cands, found)
+        tp = self._tick("NCC of candidates", tp)
         out = self._measure(jobs, As, Bs, priors, found, corr, best, alts, npxs)
+        tp = self._tick("measure (LK, quarters, tracks)", tp)
         # a pair the network steered wrong (its group was consistent but the overlap does not agree): measured
         # again over the stage's whole reach, as if the network had not been asked
         retry = [k for k, r in enumerate(out) if found[k] is not None and not r[2].ok]
@@ -126,8 +143,10 @@ class GpuMatcher:
                     out[k] = o2[j]
                     self.stats["network_missed"] += 1
                     self.stats["found_by_network"] -= 1
+        tp = self._tick("retry", tp)
         if self.tracks_on and jobs:
             self._refine_new(jobs[0][1])
+        tp = self._tick("track patches", tp)
         if self.dev.type == "cuda":
             self.torch.cuda.synchronize(self.dev)
         dt = time.perf_counter() - t0
@@ -163,12 +182,16 @@ class GpuMatcher:
         res = [None] * len(jobs)
         idx = [i for i in range(len(jobs)) if best[i] is not None]
         if idx:
+            t1 = time.perf_counter()
             d, cov, rms, used = lk([As[i] for i in idx], [Bs[i] for i in idx], [best[i] for i in idx])
+            t1 = self._tick("  LK", t1)
             for k, i in enumerate(idx):
                 if not np.all(np.isfinite(d[k])) or np.hypot(*(d[k] - best[i])) > 1.5:
                     d[k], cov[k] = best[i], np.eye(2) * 0.25
             nref = ncc_many([As[i] for i in idx], [Bs[i] for i in idx], list(d))
+            t1 = self._tick("  NCC at d", t1)
             spread = quarters([As[i] for i in idx], [Bs[i] for i in idx], list(d))
+            t1 = self._tick("  quarters", t1)
             for k, i in enumerate(idx):
                 diag = {"rms": float(rms[k]), "pixels": int(used[k])}
                 if found[i]:

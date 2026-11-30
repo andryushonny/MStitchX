@@ -119,7 +119,8 @@ class Neural:
 
 def vote(t, prior, radius, inlier_px, groups=2):
     """translations t (n, 2) of single correspondences: the largest consistent groups near the prior.
-    Returns [(count, median shift (2,), member mask over t)]"""
+    Returns [(count, median shift (2,), member mask over t)]. O(n): counts on a grid of inlier_px cells, each
+    cell with its 8 neighbours; the best block's points give the centre."""
     t = np.asarray(t, float)
     near = np.hypot(*(t - prior).T) <= radius
     out = []
@@ -128,15 +129,19 @@ def vote(t, prior, radius, inlier_px, groups=2):
         if left.sum() < 3:
             break
         tl = t[left]
-        # counts by a grid hash (O(n)) then the best cell's points: exact enough to pick the group's centre
-        D = np.hypot(tl[:, None, 0] - tl[None, :, 0], tl[:, None, 1] - tl[None, :, 1]) if len(tl) <= 3000 else None
-        if D is not None:
-            c = tl[int(np.argmax((D <= inlier_px).sum(1)))]
-        else:
-            q = np.round(tl / inlier_px).astype(np.int64)
-            _, inv, cnt = np.unique(q, axis=0, return_inverse=True, return_counts=True)
-            c = tl[int(np.argmax(cnt[inv.ravel()]))]
+        q = np.floor(tl / inlier_px).astype(np.int64)
+        cells, inv, cnt = np.unique(q, axis=0, return_inverse=True, return_counts=True)
+        inv = inv.ravel()
+        lut = {tuple(c): k for k, c in enumerate(cells)}
+        block = np.array([sum(cnt[lut[(c[0] + i, c[1] + j)]] for i in (-1, 0, 1) for j in (-1, 0, 1)
+                              if (c[0] + i, c[1] + j) in lut) for c in cells])
+        b = cells[int(np.argmax(block))]
+        inb = np.all(np.abs(q - b) <= 1, axis=1)
+        c = np.median(tl[inb], axis=0)
         mem = left & (np.hypot(*(t - c).T) <= inlier_px)
-        out.append((int(mem.sum()), np.median(t[mem], axis=0), mem))
+        if mem.sum() >= 3:
+            c = np.median(t[mem], axis=0)
+            mem = left & (np.hypot(*(t - c).T) <= inlier_px)
+        out.append((int(mem.sum()), c, mem))
         left &= ~(np.hypot(*(t - c).T) <= 3 * inlier_px)
     return out
