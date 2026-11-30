@@ -28,27 +28,16 @@ MStitchX -> MControl
 from __future__ import annotations
 
 import json
+import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 from . import __version__
-from .record import Frame
-
-
-def bayer_grey(px: np.ndarray, fmt: str) -> np.ndarray:
-    """A Bayer mosaic to grey at full resolution: the 3x3 binomial filter averages each 2x2 colour quad's
-    neighbourhood (luminance without the mosaic's checkerboard)."""
-    g = np.asarray(px, np.float32)
-    if not fmt.startswith("bayer"):
-        return g
-    k = np.array([1.0, 2.0, 1.0], np.float32) / 4
-    p = np.pad(g, 1, mode="reflect")
-    g = k[0] * p[:-2] + k[1] * p[1:-1] + k[2] * p[2:]
-    g = k[0] * g[:, :-2] + k[1] * g[:, 1:-1] + k[2] * g[:, 2:]
-    return g
+from .record import Frame, bayer_grey  # noqa: F401 (bayer_grey: kept importable here)
 
 
 class Server:
@@ -62,6 +51,12 @@ class Server:
         self.flagged = set()
         self.t_last_preview = 0.0
         self.n = 0
+        # frames are read from disk ahead (two threads) and stitched by one worker: the channel keeps reading
+        # (pause, finish, settings) while the card works
+        self.q: queue.Queue = queue.Queue()
+        self.io = ThreadPoolExecutor(max_workers=2)
+        self.worker = None
+        self.t_frames = []
 
     def send(self, obj):
         with self.lock:
@@ -83,45 +78,41 @@ class Server:
                 gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
             except Exception:
                 gpu = "no torch"
-            self.send({"type": "hello", "version": __version__, "matchers": ["pc", "xfeat", "xfeat*"], "gpu": gpu})
+            from .match import NAMES
+            self.send({"type": "hello", "version": __version__, "matchers": NAMES, "gpu": gpu})
         elif t == "start":
             from .match import get
             from .online import OnlineStitcher
             self.args = msg
             try:
-                matcher = get(msg.get("matcher", "pc"))
+                matcher = get(msg.get("matcher", "neural"))
             except Exception as e:                       # no torch, no weights: the classical one
-                self.send({"type": "log", "msg": f"matcher {msg.get('matcher')} unavailable ({e}); phase correlation"})
+                self.send({"type": "log", "msg": f"matcher {msg.get('matcher')} unavailable ({type(e).__name__}: {e}); phase correlation"})
                 matcher = get("pc")
             self.st = OnlineStitcher(msg["session"], matcher)
             Path(msg["out"]).mkdir(parents=True, exist_ok=True)
-            self.send({"type": "log", "msg": f"started ({matcher.name})"})
+            self.send({"type": "log", "msg": f"started ({matcher.name}, {getattr(matcher, 'info', {}).get('device', 'cpu')})"})
         elif t == "frame":
             if self.st is None:
                 self.send({"type": "error", "error": "frame before start"})
                 return
             meta = dict(msg["meta"])
             meta.setdefault("id", self.n)
-            path = Path(msg["path"])
-            px = np.load(path)
-            f = Frame(int(meta["id"]), meta, pixels=bayer_grey(px, str(meta.get("fmt", ""))))
-            self.st.add(f)
             self.n += 1
-            self._flags()
-            if self.n % 10 == 0:
-                g = self.st.graph
-                self.send({"type": "status", "frames": len(g.nodes), "pairs_ok": sum(e.state == "ok" for e in g.edges),
-                           "islands": g.stats.get("islands"), "backlash_um": g.stats.get("backlash_um"),
-                           "soft": len(self.st.soft), "flags": len(self.st.flags)})
-            if time.time() - self.t_last_preview > 5.0 and self.st.canvas is not None:
-                self.st.canvas.save(Path(self.args["out"]) / "preview")
-                self.t_last_preview = time.time()
-                self.send({"type": "preview", "map": str(Path(self.args["out"]) / "preview")})
+            f = Frame(int(meta["id"]), meta, path=Path(msg["path"]))
+            self.q.put((f, self.io.submit(f.image)))
+            if self.worker is None:
+                self.worker = threading.Thread(target=self._work, daemon=True)
+                self.worker.start()
         elif t in ("pause", "resume"):
             self.paused = t == "pause"
         elif t in ("finish", "stop"):
             if self.st is None:
                 return
+            if self.worker is not None:
+                self.q.put(None)
+                self.worker.join()
+                self.worker = None
             from . import report
             st = self.st.finish()
             out = Path(self.args["out"])
@@ -129,6 +120,8 @@ class Server:
                 self.st.canvas.save(out, doubt=[[k, why] for k, why in self.st.flags])
             rep = report.build(self.st)
             (out / "mstitchx_report.json").write_text(json.dumps(rep, indent=1, default=float))
+            from .slice import save_poses
+            save_poses(self.st, out / "mstitchx_poses.json")
             self.send({"type": "result", "map": str(out), "report": rep})
         elif t == "response":
             pass                                     # answers to our requests: logged by MControl
@@ -138,6 +131,35 @@ class Server:
                     setattr(self.st, k, msg[k])
         else:
             self.send({"type": "error", "error": f"unknown message type {t!r}"})
+
+    def _work(self):
+        while True:
+            item = self.q.get()
+            if item is None:
+                return
+            f, fut = item
+            try:
+                fut.result()                         # pixels read (kept on the frame until stitched)
+                self.st.add(f)
+            except Exception as e:
+                self.send({"type": "error", "error": f"frame {f.id}: {type(e).__name__}: {e}"})
+                continue
+            self._flags()
+            done = len(self.st.graph.nodes)
+            if done % 10 == 0:
+                g = self.st.graph
+                m = self.st.matcher
+                self.send({"type": "status", "frames": done, "behind": self.q.qsize(),
+                           "pairs_ok": sum(e.state == "ok" for e in g.edges), "islands": g.stats.get("islands"),
+                           "backlash_um": g.stats.get("backlash_um"), "backlash_um_by_axis": g.stats.get("backlash_um_by_axis"),
+                           "tracks": g.stats.get("tracks"), "frame_interval_s": self.st.dt,
+                           "s_per_frame": round(self.st.t_match / max(done, 1), 3),
+                           "matcher": getattr(m, "name", "?"), "device": getattr(m, "info", {}).get("device", "cpu"),
+                           "network": getattr(m, "stats", None), "soft": len(self.st.soft), "flags": len(self.st.flags)})
+            if time.time() - self.t_last_preview > 5.0 and self.st.canvas is not None:
+                self.st.canvas.save(Path(self.args["out"]) / "preview")
+                self.t_last_preview = time.time()
+                self.send({"type": "preview", "map": str(Path(self.args["out"]) / "preview")})
 
     def _flags(self):
         """new flags -> MControl: a frame placed by the stage alone or soft asks for its region again"""

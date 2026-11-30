@@ -76,3 +76,19 @@ def continuous_budget(fov_um, um_per_px, t_exp_s, fps, overlap=(0.5, 0.5), smear
         "keyframe_survives_drop": 1 - drop_rate ** max(1, int(per_key)),
         "position_blur_px": pos_sigma_um / um_per_px,
     }
+
+
+def step_and_shoot(fov_um, overlap_y=0.5, col_um=1 / 0.18, latency_s=0.15, settle_s=0.0, exp_s=0.02, fps=8.0,
+                   fps_max=10.0):
+    """The pace of a snake on the motor's steps (the ATR8300): per frame the command latency (~150 ms), the
+    step itself (one 5.6 um step at 3 mm/s: ~2 ms), the settle, then the first free-running frame whose exposure
+    starts after that: on average half a frame period later, plus the exposure. The camera stream is under
+    10 frames/s and not steady (the LAN link): fps is capped at fps_max."""
+    fps = min(fps, fps_max)
+    move = col_um / 3000.0
+    per = latency_s + move + settle_s + 0.5 / fps + exp_s
+    row_um = fov_um[1] * (1 - overlap_y)
+    um2_per_s = col_um * row_um / per
+    return {"s_per_frame": round(per, 4), "frames_per_s": round(1 / per, 3),
+            "frames_per_mm2": round(1e6 / (col_um * row_um)), "mm2_per_hour": round(um2_per_s * 3600 / 1e6, 4),
+            "time_budget_per_frame_s": round(per, 4)}

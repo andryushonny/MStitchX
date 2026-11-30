@@ -1,22 +1,27 @@
-"""The XY pose graph: where every keyframe's centre really is (stage um), from the pictures and the stage.
+"""The XY pose graph: where every frame's centre really is (stage um), from the pictures and the stage.
 
-Unknowns: x_k (2 per keyframe) and a backlash offset b (2) for frames taken while the stage ran X- (its
-X+ rows define the frame of reference). Measurements:
+Unknowns: x_k (2 per frame); the backlash, per axis: bx (2) for frames whose X was approached from the minus
+side, by (2) for Y approached from minus (the plus side is the frame of reference; a backlash shifts a frame in
+both x and y a little, so each is a 2-vector); landmarks L_t (2 per keypoint track: one physical point seen in
+several frames over time). Measurements:
 
-    pair a -> b found at d (px, cov C):     x_b - x_a = M d               weight (M C M^T)^-1, robust (Cauchy)
-    the stage said s_k:                     x_k - s_k - [dir_k < 0] b = 0  weight 1 / sigma_stage^2
-    (optional) a point known to be at P:    x_k + M (u - c) = P            control points, crosses
+    pair a -> b found at d (px, cov C):   x_b - x_a = M d                    weight (M C M^T)^-1, Cauchy
+    the stage said s_k:                   x_k - s_k - [ax<0] bx - [ay<0] by   weight 1 / sigma_stage^2
+    track t seen in frame k at u (px):    x_k + M (u - c) = L_t               weight 1 / sigma_track^2, Cauchy;
+                                                                             sigma_track measured from the
+                                                                             tracks' own scatter, every solve
+    a point known to be at P:             x_k + M (u - c) = P                 control points, crosses
+    the backlash itself:                  bx, by ~ 0 +- sigma_backlash        (keeps an axis never run backwards
+                                                                             determined)
 
-    E = sum_pairs rho(|r_ab|^2_Sigma) + sum_k |x_k - s_k - b_k|^2 / sigma_s^2 + sum_anchors ...
-
-M (px -> um) is the fixed calibration. Solved by conjugate gradients on the normal equations (sparse: a frame
-touches only its neighbours), iteratively reweighted for the Cauchy loss, warm-started from the last solution so
-a new frame costs little. A pair the rest disowns (5 sigma after the robust fit) is rejected and reported;
-islands (frames tied to the rest by no accepted pair) and the closure of every row-to-row cycle are reported.
+M (px -> um) is the fixed calibration, c the frame centre. Solved by conjugate gradients on the normal equations
+(sparse: a frame touches only its neighbours and its tracks), iteratively reweighted, warm-started; on the card
+when one is given (float64 there too). A pair the rest disowns (5 sigma) is rejected and reported; islands
+(frames joined to the rest by no accepted pair or track) are reported.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -40,28 +45,46 @@ class Edge:
 class Node:
     key: int               # frame id
     s: np.ndarray          # stage reading of its centre (um)
-    dir: int               # +1 X+, -1 X-
+    dir: int               # +1 X+, -1 X- (the row's direction)
     row: int
     pas: int = 0
     x: np.ndarray | None = None
+    approach: tuple = (1, 1)   # the side each axis was last approached from (+1 / -1)
+    t: float = 0.0             # when it was taken (s from the first frame): the third axis
 
 
 class PoseGraph:
-    def __init__(self, M: np.ndarray, sigma_stage_um: float = 1.5, cauchy: float = 3.0, backlash: bool = True):
+    def __init__(self, M: np.ndarray, sigma_stage_um: float = 1.0, cauchy: float = 3.0, backlash: bool = True,
+                 sigma_backlash_um: float = 10.0, frame_size=(0, 0), dev=None):
         self.M = np.asarray(M, float)
+        self.Minv = np.linalg.inv(self.M)
         self.sig_s = float(sigma_stage_um)
+        self.sig_b = float(sigma_backlash_um)
         self.c = float(cauchy)
         self.nodes: list[Node] = []
         self.index: dict[int, int] = {}
         self.edges: list[Edge] = []
         self.anchors: list = []        # (node, u px offset from centre, P um, sigma um)
-        self.b = np.zeros(2)
+        self.B = np.zeros((2, 2))      # columns: bx, by
         self.fit_backlash = backlash
+        self.wh = frame_size           # (w, h): the centre c = ((w-1)/2, (h-1)/2)
+        self.obs_t: list = []          # track observations: track id, node, u (px)
+        self.obs_k: list = []
+        self.obs_u: list = []
+        self.L: dict = {}              # track -> landmark (um), warm start
+        self.sig_t_um = None           # measured scatter of track observations
+        self.dev = dev
         self.stats: dict = {}
 
+    @property
+    def b(self):
+        """the X backlash (frames approached X-): as before"""
+        return self.B[:, 0]
+
     # --- building
-    def add_node(self, key, s, dir=1, row=0, pas=0, x0=None) -> int:
-        n = Node(key, np.asarray(s, float), int(dir), int(row), int(pas))
+    def add_node(self, key, s, dir=1, row=0, pas=0, x0=None, approach=None, t=0.0) -> int:
+        ap = tuple(int(np.sign(v)) or 1 for v in (approach if approach is not None else (dir, 1)))[:2]
+        n = Node(key, np.asarray(s, float), int(dir), int(row), int(pas), approach=ap, t=float(t))
         n.x = np.asarray(x0 if x0 is not None else s, float).copy()
         self.index[key] = len(self.nodes)
         self.nodes.append(n)
@@ -75,101 +98,177 @@ class PoseGraph:
         self.edges.append(e)
         return e
 
+    def add_obs(self, track, key, u):
+        if key not in self.index:
+            return
+        self.obs_t.append(int(track))
+        self.obs_k.append(self.index[key])
+        self.obs_u.append(np.asarray(u, float))
+
     def predict(self, key_new, ka, d) -> np.ndarray:
         """where a new frame is, from one accepted pair (for the preview, before the next solve)"""
         return self.nodes[self.index[ka]].x + self.M @ np.asarray(d, float)
 
+    def _centre(self):
+        w, h = self.wh
+        return np.array([(w - 1) / 2, (h - 1) / 2])
+
     # --- solving
-    def solve(self, iters: int = 6):
+    def solve(self, iters: int = 8):
         N = len(self.nodes)
         if N == 0:
-            return
+            return {}
         nb = 2 * N
-        nun = nb + 2
-        x = np.concatenate([np.concatenate([n.x for n in self.nodes]), self.b])
-        # pairs disowned by an earlier solve get another chance (the frames round them may have moved since)
         for e in self.edges:
             if e.state == "rejected" and e.why.startswith("disowned"):
                 e.state = "ok"
         use = [e for e in self.edges if e.state == "ok"]
-        S_inv = []
-        for e in use:
-            C = self.M @ e.cov @ self.M.T + np.eye(2) * 1e-8
-            S_inv.append(np.linalg.cholesky(np.linalg.inv(C)).T)       # L with L^T L = C^-1
-        S_inv = np.array(S_inv) if use else np.zeros((0, 2, 2))
-        md = np.array([self.M @ e.d for e in use]) if use else np.zeros((0, 2))
-        ea = np.array([e.a for e in use], int)
-        eb = np.array([e.b for e in use], int)
-        dirs = np.array([n.dir for n in self.nodes])
+        E = len(use)
+        # pairs, whitened: L with L^T L = (M C M^T)^-1
+        if E:
+            C = np.einsum("ij,ejk,lk->eil", self.M, np.array([e.cov for e in use]), self.M) + np.eye(2) * 1e-8
+            Lw = np.linalg.cholesky(np.linalg.inv(C)).transpose(0, 2, 1)
+            md = np.einsum("ij,ej->ei", self.M, np.array([e.d for e in use]))
+            ea = np.array([e.a for e in use], int)
+            eb = np.array([e.b for e in use], int)
+        else:
+            Lw, md, ea, eb = np.zeros((0, 2, 2)), np.zeros((0, 2)), np.zeros(0, int), np.zeros(0, int)
+        # tracks with two observations or more
+        tid = np.array(self.obs_t, int)
+        ok_tracks = {}
+        if len(tid):
+            u_, cnt = np.unique(tid, return_counts=True)
+            for t_, c_ in zip(u_, cnt):
+                if c_ >= 2:
+                    ok_tracks[int(t_)] = len(ok_tracks)
+        osel = np.array([t in ok_tracks for t in self.obs_t], bool) if len(tid) else np.zeros(0, bool)
+        ot = np.array([ok_tracks[t] for t in tid[osel]], int) if osel.any() else np.zeros(0, int)
+        ok_ = np.array(self.obs_k, int)[osel] if osel.any() else np.zeros(0, int)
+        Mu = (np.array(self.obs_u)[osel] - self._centre()) @ self.M.T if osel.any() else np.zeros((0, 2))
+        T = len(ok_tracks)
+        nl = nb + 4
+        nun = nl + 2 * T
+        x = np.zeros(nun)
+        x[:nb] = np.concatenate([n.x for n in self.nodes])
+        x[nb:nl] = self.B.T.reshape(-1)          # bx (2), by (2)
+        inv_tr = {v: k for k, v in ok_tracks.items()}
+        if T:
+            # landmarks: warm start, else the mean of their observations
+            P = x[2 * ok_ + 0], x[2 * ok_ + 1]
+            pts = np.stack(P, 1) + Mu
+            s = np.zeros((T, 2))
+            np.add.at(s, ot, pts)
+            m = s / np.bincount(ot, minlength=T)[:, None]
+            for j in range(T):
+                m[j] = self.L.get(inv_tr[j], m[j])
+            x[nl:] = m.reshape(-1)
+        sig_t = self.sig_t_um or 0.1 * float(np.sqrt(abs(np.linalg.det(self.M))))
+        ap = np.array([n.approach for n in self.nodes], int)
+        negx, negy = (ap[:, 0] < 0).astype(float), (ap[:, 1] < 0).astype(float)
         sk = np.array([n.s for n in self.nodes])
-        w_e = np.ones(len(use))
-        z = np.zeros(len(use))
+        w_e = np.ones(E)
+        w_o = np.ones(len(ot))
+        z = np.zeros(E)
+        rows_I, rows_C, rows_R = [], [], []
+
+        def block(I, Cf, R):
+            rows_I.append(np.asarray(I, np.int64))
+            rows_C.append(np.asarray(Cf, float))
+            rows_R.append(np.asarray(R, float))
+
         for it in range(iters):
-            # rows: whitened pair residuals (2 per pair), stage priors (2 per frame), anchors
-            idx, coef, rhs, wts = [], [], [], []
-            for k in range(len(use)):
-                L = S_inv[k]
-                for r in range(2):
-                    # L[r] . (x_b - x_a - md)
-                    idx.append([2 * eb[k], 2 * eb[k] + 1, 2 * ea[k], 2 * ea[k] + 1, 0, 0])
-                    coef.append([L[r, 0], L[r, 1], -L[r, 0], -L[r, 1], 0.0, 0.0])
-                    rhs.append(L[r] @ md[k])
-                    wts.append(w_e[k])
-            for k in range(N):
-                for r in range(2):
-                    bl = self.fit_backlash and dirs[k] < 0
-                    idx.append([2 * k + r, nb + r if bl else 0, 0, 0, 0, 0])
-                    coef.append([1.0 / self.sig_s, -1.0 / self.sig_s if bl else 0.0, 0, 0, 0, 0])
-                    rhs.append(sk[k, r] / self.sig_s)
-                    wts.append(1.0)
-            for (k, u, P, sg) in self.anchors:
+            rows_I.clear(), rows_C.clear(), rows_R.clear()
+            W = []
+            for r in range(2):
+                # pairs: L[r] . (x_b - x_a - md)
+                if E:
+                    block(np.stack([2 * eb, 2 * eb + 1, 2 * ea, 2 * ea + 1], 1),
+                          np.stack([Lw[:, r, 0], Lw[:, r, 1], -Lw[:, r, 0], -Lw[:, r, 1]], 1),
+                          np.einsum("ej,ej->e", Lw[:, r], md))
+                    W.append(w_e)
+                # stage priors: (x_k - s_k - negx bx - negy by) / sigma
+                bl = 1.0 if self.fit_backlash else 0.0
+                k = np.arange(N)
+                block(np.stack([2 * k + r, np.full(N, nb + r), np.full(N, nb + 2 + r), np.zeros(N, int)], 1),
+                      np.stack([np.full(N, 1.0), -bl * negx, -bl * negy, np.zeros(N)], 1) / self.sig_s,
+                      sk[:, r] / self.sig_s)
+                W.append(np.ones(N))
+                # tracks: (x_k + Mu - L_t) / sigma_t
+                if len(ot):
+                    block(np.stack([2 * ok_ + r, nl + 2 * ot + r, np.zeros(len(ot), int), np.zeros(len(ot), int)], 1),
+                          np.stack([np.full(len(ot), 1.0), np.full(len(ot), -1.0), np.zeros(len(ot)), np.zeros(len(ot))], 1) / sig_t,
+                          -Mu[:, r] / sig_t)
+                    W.append(w_o)
+            # the backlash ~ 0 (weakly); anchors
+            block(np.array([[nb + j, 0, 0, 0] for j in range(4)]), np.array([[1.0 / self.sig_b, 0, 0, 0]] * 4), np.zeros(4))
+            W.append(np.ones(4))
+            for (kk, u, Pp, sg) in self.anchors:
                 off = self.M @ np.asarray(u, float)
-                for r in range(2):
-                    idx.append([2 * k + r, 0, 0, 0, 0, 0])
-                    coef.append([1.0 / sg, 0, 0, 0, 0, 0])
-                    rhs.append((P[r] - off[r]) / sg)
-                    wts.append(1.0)
-            I, Cf, Rh, W = (np.array(idx, np.int64), np.array(coef, float), np.array(rhs, float), np.array(wts, float))
-            x = _cg(I, Cf, W, Rh, nun, x)
-            if not len(use):
-                break
-            # Cauchy reweighting on the pairs' whitened residual length
-            res = np.stack([x[2 * eb], x[2 * eb + 1]], 1) - np.stack([x[2 * ea], x[2 * ea + 1]], 1) - md
-            z = np.linalg.norm(np.einsum("kij,kj->ki", S_inv, res), axis=1)
-            w_new = 1.0 / (1.0 + (z / self.c) ** 2)
-            if np.max(np.abs(w_new - w_e)) < 1e-3:
+                block(np.array([[2 * kk, 0, 0, 0], [2 * kk + 1, 0, 0, 0]]), np.array([[1.0 / sg, 0, 0, 0]] * 2),
+                      (np.asarray(Pp, float) - off) / sg)
+                W.append(np.ones(2))
+            I = np.concatenate(rows_I)
+            Cf = np.concatenate(rows_C)
+            Rh = np.concatenate(rows_R)
+            Wt = np.concatenate(W)
+            x = solve_rows(I, Cf, Wt, Rh, nun, x, self.dev)
+            changed = False
+            if E:
+                res = np.stack([x[2 * eb], x[2 * eb + 1]], 1) - np.stack([x[2 * ea], x[2 * ea + 1]], 1) - md
+                z = np.linalg.norm(np.einsum("kij,kj->ki", Lw, res), axis=1)
+                w_new = 1.0 / (1.0 + (z / self.c) ** 2)
+                changed |= np.max(np.abs(w_new - w_e)) > 1e-3
                 w_e = w_new
+            if len(ot):
+                ro = np.stack([x[2 * ok_], x[2 * ok_ + 1]], 1) + Mu - np.stack([x[nl + 2 * ot], x[nl + 2 * ot + 1]], 1)
+                rn = np.linalg.norm(ro, axis=1)
+                nbar = len(ot) / max(T, 1)
+                sig_new = max(np.median(rn) / 1.1774 * np.sqrt(nbar / max(nbar - 1, 1e-3)),
+                              0.005 * float(np.sqrt(abs(np.linalg.det(self.M)))))
+                changed |= abs(sig_new - sig_t) > 0.05 * sig_t
+                sig_t = sig_new
+                w_new = 1.0 / (1.0 + (rn / sig_t / self.c) ** 2)
+                changed |= np.max(np.abs(w_new - w_o)) > 1e-3
+                w_o = w_new
+            if not changed:
                 break
-            w_e = w_new
         for k, n in enumerate(self.nodes):
             n.x = x[2 * k:2 * k + 2].copy()
-        self.b = x[nb:nb + 2].copy() if self.fit_backlash else np.zeros(2)
-        # pairs the solution disowns
-        Minv = np.linalg.inv(self.M)
+        self.B = x[nb:nl].reshape(2, 2).T.copy() if self.fit_backlash else np.zeros((2, 2))
+        if T:
+            Lm = x[nl:].reshape(T, 2)
+            for j in range(T):
+                self.L[inv_tr[j]] = Lm[j].copy()
+            self.sig_t_um = sig_t
         rej = 0
         for k, e in enumerate(use):
-            r = Minv @ (self.nodes[e.b].x - self.nodes[e.a].x) - e.d
+            r = self.Minv @ (self.nodes[e.b].x - self.nodes[e.a].x) - e.d
             e.resid_px = float(np.hypot(*r))
-            if len(use) and z[k] > 5.0:
+            if z[k] > 5.0:
                 e.state, e.why = "rejected", f"disowned by the rest ({z[k]:.1f} sigma)"
                 rej += 1
-        # doubtful pairs (two candidates): the one the solution agrees with, if clearly
         for e in self.edges:
             if e.state != "doubtful" or e.alt_d is None:
                 continue
-            got = Minv @ (self.nodes[e.b].x - self.nodes[e.a].x)
+            got = self.Minv @ (self.nodes[e.b].x - self.nodes[e.a].x)
             d1, d2 = np.hypot(*(got - e.d)), np.hypot(*(got - e.alt_d))
             if d2 < d1 and d1 > 3 * max(0.2, d2):
                 e.d, e.alt_d, e.state, e.why = e.alt_d.copy(), e.d.copy(), "ok", "settled by its neighbours (the other candidate)"
             elif d1 < d2 and d2 > 3 * max(0.2, d1):
                 e.state, e.why = "ok", "settled by its neighbours"
-        self.stats = {"frames": N, "pairs": len(self.edges), "pairs_used": len(use) - rej, "rejected": rej,
+        s_px = float(np.sqrt(abs(np.linalg.det(self.M))))
+        self.stats = {"frames": N, "pairs": len(self.edges), "pairs_used": E - rej, "rejected": rej,
                       "doubtful": sum(e.state == "doubtful" for e in self.edges),
-                      "backlash_um": self.b.round(4).tolist(), "islands": self.islands()}
+                      "backlash_um": self.B[:, 0].round(4).tolist(),
+                      "backlash_um_by_axis": {"x": self.B[:, 0].round(4).tolist(), "y": self.B[:, 1].round(4).tolist()},
+                      "tracks": T, "track_obs": int(len(ot)),
+                      "track_sigma_px": round(sig_t / s_px, 4) if T else None,
+                      "track_frames_mean": round(len(ot) / T, 2) if T else None,
+                      "islands": self.islands()}
         return self.stats
 
     def islands(self) -> int:
-        """groups of frames no accepted pair joins (each hangs on the stage alone)"""
+        """groups of frames no accepted pair (or shared track) joins: each hangs on the stage alone"""
         parent = list(range(len(self.nodes)))
 
         def find(i):
@@ -180,10 +279,24 @@ class PoseGraph:
         for e in self.edges:
             if e.state == "ok":
                 parent[find(e.a)] = find(e.b)
+        first = {}
+        for t, k in zip(self.obs_t, self.obs_k):
+            if t in first:
+                parent[find(k)] = find(first[t])
+            else:
+                first[t] = k
         return len({find(i) for i in range(len(self.nodes))})
 
     def positions(self) -> np.ndarray:
         return np.array([n.x for n in self.nodes])
+
+
+def solve_rows(idx, coef, w, rhs, n, x0=None, dev=None, tol=1e-12, maxit=5000):
+    """min sum_i w_i (coef_i . x[idx_i] - rhs_i)^2 by preconditioned conjugate gradients (normal equations);
+    on the card when `dev` is a CUDA device"""
+    if dev is not None and getattr(dev, "type", "cpu") == "cuda":
+        return _cg_torch(idx, coef, w, rhs, n, x0, dev, tol, maxit)
+    return _cg(idx, coef, w, rhs, n, x0, tol, maxit)
 
 
 def _cg(idx, coef, w, rhs, n, x0=None, tol=1e-12, maxit=5000):
@@ -217,3 +330,43 @@ def _cg(idx, coef, w, rhs, n, x0=None, tol=1e-12, maxit=5000):
         p = z + (rz2 / rz) * p
         rz = rz2
     return x
+
+
+def _cg_torch(idx, coef, w, rhs, n, x0, dev, tol, maxit):
+    import torch
+    I = torch.as_tensor(idx, device=dev)
+    C = torch.as_tensor(coef, device=dev, dtype=torch.float64)
+    Wt = torch.as_tensor(w, device=dev, dtype=torch.float64)
+    R = torch.as_tensor(rhs, device=dev, dtype=torch.float64)
+    flat = I.reshape(-1)
+
+    def A(x):
+        return (C * x[I]).sum(1)
+
+    def At(y):
+        return torch.zeros(n, device=dev, dtype=torch.float64).index_add_(0, flat, (C * y[:, None]).reshape(-1))
+
+    diag = torch.zeros(n, device=dev, dtype=torch.float64).index_add_(0, flat, (C * C * Wt[:, None]).reshape(-1))
+    diag[diag <= 0] = 1.0
+    b = At(Wt * R)
+    x = torch.zeros(n, device=dev, dtype=torch.float64) if x0 is None else torch.as_tensor(x0, device=dev, dtype=torch.float64).clone()
+    r = b - At(Wt * A(x))
+    z = r / diag
+    p = z.clone()
+    rz = r @ z
+    bn = float(torch.linalg.norm(b)) + 1e-300
+    for it in range(maxit):
+        Ap = At(Wt * A(p))
+        pAp = p @ Ap
+        if float(pAp) <= 0:
+            break
+        a = rz / pAp
+        x += a * p
+        r -= a * Ap
+        if it % 10 == 0 and float(torch.linalg.norm(r)) < tol * bn:
+            break
+        z = r / diag
+        rz2 = r @ z
+        p = z + (rz2 / rz) * p
+        rz = rz2
+    return x.cpu().numpy()

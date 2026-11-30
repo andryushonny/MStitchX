@@ -31,6 +31,19 @@ from pathlib import Path
 import numpy as np
 
 
+def bayer_grey(px: np.ndarray, fmt: str) -> np.ndarray:
+    """A Bayer mosaic to grey at full resolution: the 3x3 binomial filter averages each 2x2 colour quad's
+    neighbourhood (luminance without the mosaic's checkerboard). Anything else as it is."""
+    if not fmt.startswith("bayer"):
+        return px
+    g = np.asarray(px, np.float32)
+    k = np.array([1.0, 2.0, 1.0], np.float32) / 4
+    p = np.pad(g, 1, mode="reflect")
+    g = k[0] * p[:-2] + k[1] * p[1:-1] + k[2] * p[2:]
+    g = k[0] * g[:, :-2] + k[1] * g[:, 1:-1] + k[2] * g[:, 2:]
+    return g
+
+
 @dataclass
 class Frame:
     id: int
@@ -38,10 +51,19 @@ class Frame:
     pixels: np.ndarray | None = None
     path: Path | None = None
 
-    def image(self) -> np.ndarray:
-        if self.pixels is None:
-            self.pixels = np.load(self.path)
-        return self.pixels
+    def image(self, keep: bool = True) -> np.ndarray:
+        """grey pixels (a Bayer mosaic made grey at full resolution); keep=False: read from disk, not cached"""
+        if self.pixels is not None:
+            return self.pixels
+        px = bayer_grey(np.load(self.path), str(self.meta.get("fmt", "")))
+        if keep:
+            self.pixels = px
+        return px
+
+    def forget(self):
+        """drop the pixels held in memory, if the file can give them again"""
+        if self.path is not None:
+            self.pixels = None
 
     @property
     def xy(self) -> np.ndarray:

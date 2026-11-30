@@ -28,6 +28,8 @@ class Camera:
     noise: float = 0.01          # of full scale, per exposure
     bits: int = 12
     exp_us: float = 20000.0
+    fps: float = 8.0             # free-running, under 10 /s and not steady (the LAN link): the next frame after
+                                 # the stage settles comes 0..1/fps later
 
     def matrix(self) -> np.ndarray:
         """frame px offset from the centre -> stage um"""
@@ -41,7 +43,7 @@ class StageModel:
     repeat_um: float = 0.3       # 1 sigma per move
     backlash_um: tuple = (1.2, 0.2)   # offset on X- rows
     drift_um_per_s: tuple = (0.002, -0.001)
-    move_s: float = 0.15         # step + settle
+    move_s: float = 0.15         # command latency (~150 ms on the ATR8300) + one step + settle
     reported_sigma_um: float = 1.5
 
 
@@ -163,7 +165,8 @@ def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stag
     plan = Snake(x0, y0, x1, y1, col_steps * motor, row_steps * motor, motor, lead=2, one_way=one_way)
     session = {"camera": {"w": cam.w, "h": cam.h, "um_per_px": cam.um_per_px, "turn_deg": cam.turn_deg,
                           "flip_y": cam.flip_y, "bits": cam.bits, "matrix": cam.matrix().tolist()},
-               "stage": {"motor_um": motor, "reported_sigma_um": stage.reported_sigma_um, "encoder": False},
+               "stage": {"motor_um": motor, "reported_sigma_um": stage.reported_sigma_um, "encoder": False,
+                         "backlash_max_um": 5.0, "latency_ms": 150.0},
                "plan": {"area": list(area), "col_step_um": plan.col_step, "row_step_um": plan.row_step,
                         "one_way": one_way, "passes": passes},
                "source": "mstitchx.sim", "seed": seed}
@@ -174,7 +177,7 @@ def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stag
     for ps in range(passes):
         for p in plan.positions():
             cmd = np.array([p["x"], p["y"]])
-            t += int(stage.move_s * 1e9)
+            t += int((stage.move_s + rng.uniform(0, 1 / cam.fps)) * 1e9)
             drift = np.asarray(stage.drift_um_per_s) * t / 1e9
             truth = cmd + drift + rng.normal(0, stage.repeat_um, 2)
             if p["dir"] < 0:
@@ -190,6 +193,7 @@ def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stag
                     "xyz_um": [float(cmd[0]), float(cmd[1]), 0.0], "xyz_source": "commanded-model",
                     "xyz_sigma_um": stage.reported_sigma_um, "moving": False, "exp_us": cam.exp_us, "gain": 1.0,
                     "row": p["row"], "dir": p["dir"], "col": p["col"], "pass": ps, "lead": p["lead"],
+                    "approach": [p["dir"], 1, -1],
                     "z_um": 0.0, "optics": "sim", "truth_um": [float(truth[0]), float(truth[1])], "soft": is_soft}
             wr.frame(meta, px)
             t += int(cam.exp_us * 1e3)

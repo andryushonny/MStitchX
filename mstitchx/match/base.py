@@ -24,6 +24,36 @@ class Match:
         return self.alt_d is not None and self.alt_ncc > 0.9 * self.ncc
 
 
+def verdict(name, d, cov, n_ref, spread, alt_ncc, alt_d, npx, min_ncc, max_spread, diag=None, z_min=6.0) -> Match:
+    """the same acceptance rules for every matcher. Honest uncertainty: the formal covariance (noise only) plus
+    how far independent parts of the overlap disagree (texture-poor overlaps, residual distortion), never below
+    0.01 px. Accepted when the four quarters of the overlap agree within max_spread and the match is real:
+    either NCC over the whole overlap >= min_ncc, or - over faint substrate, where even the right match has a
+    low NCC - it stands far above chance: two unrelated band-passed overlaps of n pixels correlate by about
+    +-sqrt(4 / n) (measured: ~3 pixels per independent sample), so NCC >= z_min times that, and at least twice
+    the best other candidate. A candidate elsewhere almost as good makes the pair doubtful (kept out until its
+    neighbours settle it)."""
+    cov = np.asarray(cov, float) + np.eye(2) * ((spread / 2) ** 2 + 0.01 ** 2)
+    chance = float(np.sqrt(4.0 / max(npx, 1)))
+    z = n_ref / chance
+    strong = n_ref >= min_ncc
+    faint = z >= z_min and n_ref >= 2.0 * max(alt_ncc, 0.0) and n_ref >= 0.02
+    why = []
+    if not (strong or faint):
+        why.append(f"ncc {n_ref:.3f}: under {min_ncc} and only {z:.1f} sigma above chance")
+    if spread > max_spread:
+        why.append(f"parts disagree by {spread:.2f} px")
+    if alt_d is not None and alt_ncc > 0.9 * n_ref:
+        why.append(f"another match {np.round(np.asarray(alt_d) - d, 1).tolist()} px away almost as good ({alt_ncc:.2f})")
+    diag = dict(diag or {})
+    diag["ncc_sigma"] = round(float(z), 1)
+    if faint and not strong:
+        diag["faint"] = True
+    return Match(np.asarray(d, float), cov, float(n_ref), bool((strong or faint) and spread <= max_spread),
+                 alt_ncc=float(alt_ncc), alt_d=None if alt_d is None else np.asarray(alt_d, float),
+                 spread_px=float(spread), n_px=int(npx), method=name, why="; ".join(why), diag=diag)
+
+
 class Matcher:
     name = "base"
 

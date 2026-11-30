@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mstitchx"
-version = "0.1.0"
+version = "0.2.0"
 description = "Continuous microscope scanning with live stitching for metrology: snake scans, learned and classical matchers, robust XY pose graph"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,8 +13,9 @@ authors = [{ name = "andryushonny" }]
 dependencies = ["numpy>=1.24", "pillow>=10"]
 
 [project.optional-dependencies]
-# learned matchers (XFeat + LighterGlue through torch.hub); CUDA wheels from pytorch.org for the GPU
-neural = ["torch>=2.1", "kornia>=0.7"]
+# the neural matcher (XFeat + LighterGlue through torch.hub). For the graphics card install torch from
+# https://download.pytorch.org/whl/cu126 first (PyPI's torch on Windows is the CPU build)
+neural = ["torch>=2.1", "kornia>=0.7", "tqdm"]
 test = ["pytest>=7"]
 
 [project.scripts]

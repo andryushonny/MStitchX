@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .base import Match, Matcher, ncc_at, overlap_box, prepare, refine_lk
+from .base import Match, Matcher, ncc_at, overlap_box, prepare, refine_lk, verdict
 
 
 class PhaseCorr(Matcher):
@@ -81,17 +81,5 @@ class PhaseCorr(Matcher):
                 if uq > 200 and np.all(np.isfinite(dq)) and np.trace(cq) < 1.0:
                     qs.append(dq)
         spread = float(np.max(np.hypot(*(np.array(qs) - d).T))) if len(qs) >= 2 else 0.0
-        # honest uncertainty: the formal one (noise only) plus how far independent parts of the overlap
-        # disagree (texture-poor overlaps, residual distortion), never below 0.01 px
-        cov = cov + np.eye(2) * ((spread / 2) ** 2 + 0.01 ** 2)
-        why = []
-        ok = n_ref >= self.min_ncc
-        if not ok:
-            why.append(f"ncc {n_ref:.2f} < {self.min_ncc}")
-        if spread > self.max_spread:
-            why.append(f"parts disagree by {spread:.2f} px")
-        if alt[1] is not None and alt[0] > 0.9 * n_ref:
-            why.append(f"another match {np.round(alt[1] - d, 1).tolist()} px away almost as good ({alt[0]:.2f})")
-        return Match(d, cov, n_ref, ok and spread <= self.max_spread, alt_ncc=float(alt[0]), alt_d=alt[1],
-                     spread_px=spread, n_px=npx, method=self.name, why="; ".join(why),
-                     diag={"peaks": [[float(s[0]), *np.round(s[1], 2).tolist()] for s in scored], "rms": rms})
+        return verdict(self.name, d, cov, n_ref, spread, alt[0], alt[1], npx, self.min_ncc, self.max_spread,
+                       {"peaks": [[float(s[0]), *np.round(s[1], 2).tolist()] for s in scored], "rms": rms})

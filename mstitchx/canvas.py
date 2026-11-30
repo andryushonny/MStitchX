@@ -44,7 +44,8 @@ class TiledCanvas:
         if self.origin is None:
             self.origin = (x[0] - 4 * self.half[0], x[1] + 4 * self.half[1])
         old = self.frames.get(key)
-        self.frames[key] = (img, np.asarray(x, float).copy())
+        # half precision is plenty for drawing (the measurements never come from here) and halves the memory
+        self.frames[key] = (img.astype(np.float16), np.asarray(x, float).copy())
         if soft:
             self.soft.add(key)
         self._mark(x)

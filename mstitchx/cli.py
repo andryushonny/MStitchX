@@ -1,7 +1,9 @@
-"""mstitchx sim | run | serve | budget
+"""mstitchx sim | run | slice | serve | budget | gpu
 
     mstitchx sim OUT [--area x0 y0 x1 y1] [--rows-step N] [--one-way] [--passes N] [--drop P]
-    mstitchx run REC --out DIR [--matcher pc|xfeat|xfeat*] [--speed X] [--drop P]   replay -> stitch -> report
+    mstitchx run REC --out DIR [--matcher neural|neural-mnn|pc-gpu|pc] [--speed X] [--drop P]   replay -> stitch -> report
+    mstitchx slice REC RUN --region x0 y0 x1 y1 --out DIR [--umpp S] [--every N]   the (x, y, t) volume
+    mstitchx gpu                                     what the card is and what it does per frame (a quick benchmark)
     mstitchx serve                                   JSON lines on stdin/stdout: MControl's channel (protocol.py)
     mstitchx budget --fov 57 43 --umpp 0.044 --exp-ms 20 --fps 30           continuous-scan numbers
 """
@@ -29,10 +31,18 @@ def main(argv=None):
     r = sub.add_parser("run", help="replay a recording through the live stitcher, save the panorama and a report")
     r.add_argument("rec", type=Path)
     r.add_argument("--out", type=Path, required=True)
-    r.add_argument("--matcher", default="pc")
+    r.add_argument("--matcher", default="neural")
     r.add_argument("--speed", type=float, default=0.0, help="times real time (0: as fast as it goes)")
     r.add_argument("--drop", type=float, default=0.0, help="extra share of frames lost on the way")
     r.add_argument("--no-canvas", action="store_true")
+    sl = sub.add_parser("slice", help="the scan as a volume (x, y, t): 2D surface + time")
+    sl.add_argument("rec", type=Path)
+    sl.add_argument("run", type=Path)
+    sl.add_argument("--region", type=float, nargs=4, required=True, help="x0 y0 x1 y1, stage um")
+    sl.add_argument("--umpp", type=float, default=None, help="um per pixel of the volume (default: the camera's)")
+    sl.add_argument("--every", type=int, default=1)
+    sl.add_argument("--out", type=Path, required=True)
+    sub.add_parser("gpu", help="the card and a quick benchmark")
     b = sub.add_parser("budget", help="what a continuous row asks of the hardware")
     b.add_argument("--fov", type=float, nargs=2, required=True, help="field of view, um")
     b.add_argument("--umpp", type=float, required=True)
@@ -53,7 +63,12 @@ def main(argv=None):
         from .online import OnlineStitcher
         from .record import Recording
         rec = Recording.open(a.rec)
-        st = OnlineStitcher(rec.session, get(a.matcher), canvas=not a.no_canvas)
+        try:
+            matcher = get(a.matcher)
+        except Exception as e:
+            print(f"matcher {a.matcher} unavailable ({type(e).__name__}: {e}); phase correlation on the CPU")
+            matcher = get("pc")
+        st = OnlineStitcher(rec.session, matcher, canvas=not a.no_canvas)
         t = time.perf_counter()
         for f in rec.replay(a.speed, a.drop):
             st.add(f)
@@ -72,8 +87,16 @@ def main(argv=None):
         if st.canvas is not None:
             st.canvas.save(a.out / "map", doubt=[[k, why] for k, why in st.flags])
         (a.out / "report.json").write_text(json.dumps(rep, indent=1, default=float))
+        from .slice import save_poses
+        save_poses(st, a.out / "poses.json")
         print(report.text(rep))
         print(f"{rep['frames_per_s']} frames/s -> {a.out}")
+    elif a.cmd == "slice":
+        from .slice import build
+        print(json.dumps(build(a.rec, a.run, a.region, a.umpp, a.every, a.out), indent=1))
+    elif a.cmd == "gpu":
+        from .gpu.bench import main as gmain
+        gmain()
     elif a.cmd == "budget":
         from .plan import continuous_budget
         print(json.dumps(continuous_budget(a.fov, a.umpp, a.exp_ms / 1000, a.fps, a.overlap), indent=1))
