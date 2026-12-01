@@ -108,6 +108,20 @@ class World:
         self.img = _blur(img, 0.25 / self.wpp)
         return self
 
+    @classmethod
+    def from_image(cls, img, um_per_px: float, x0: float = 0.0, y0: float = 0.0):
+        """A real picture as the sample (an exported map, a photo): grey 0..1, um_per_px its scale. Image row r
+        is stage y0 + r um_per_px (as the drawn worlds)."""
+        a = np.asarray(img, np.float32)
+        if a.ndim == 3:
+            a = a[..., :3] @ np.array([0.299, 0.587, 0.114], np.float32)
+        if a.max() > 1.5:
+            a = a / 255.0
+        H, W = a.shape
+        w = cls(x0, y0, x0 + (W - 1) * um_per_px, y0 + (H - 1) * um_per_px, wpp=um_per_px)
+        w.img = a
+        return w
+
     def sample(self, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
         """the sample at stage points (um), bilinear"""
         fx = (X - self.x0) / self.wpp

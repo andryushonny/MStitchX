@@ -268,8 +268,19 @@ class OnlineStitcher:
             g.cross = []
             return
         P = np.array([g.nodes[i].x + self.M @ (u - c0) for i, u in sight])
-        if self.lattice.A is None and self.lattice.e is not None and len(P) < 6:
-            self.lattice.e = None                     # few crosses yet: the lattice estimated again
+        # a cross is real when two frames saw it at the same place (noise and a crystal's corner do not repeat
+        # there): sightings within 1 um of one another from different frames; the rest wait for a second view
+        keep = np.zeros(len(P), bool)
+        D = np.hypot(P[:, None, 0] - P[None, :, 0], P[:, None, 1] - P[None, :, 1])
+        fr = np.array([i for i, _ in sight])
+        for a_ in range(len(P)):
+            if np.any((D[a_] < 1.0) & (fr != fr[a_])):
+                keep[a_] = True
+        sight = [s_ for s_, k_ in zip(sight, keep) if k_]
+        P = P[keep]
+        if not len(P):
+            g.cross = []
+            return
         nd = self.lattice.nodes(P)
         g.cross = [[i, u, D, held_out(n), n] for (i, u), (n, D) in zip(sight, nd) if n is not None]
 

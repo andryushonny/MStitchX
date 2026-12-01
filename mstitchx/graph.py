@@ -293,6 +293,14 @@ class PoseGraph:
         if self.lat_on:
             self.lat = x[nlat:nl].copy()
             self.sig_c = sig_c
+            # a lattice the crosses do not fit (wrong crosses, wrong numbering) is not a ruler: left out, and
+            # said so, rather than pulling the frames
+            if sig_c > 0.3 and _depth < 3:
+                self.cross = []
+                self.lat_on = False
+                self.lat = np.array([0.0, 0.0, 1.0, 0.0])
+                self.lattice_rejected = f"the crosses do not fit one lattice (scatter {sig_c:.2f} um): not used"
+                return self.solve(iters, _depth + 1)
         if T:
             Lm = x[nl:].reshape(T, 2)
             for j in range(T):
@@ -438,7 +446,7 @@ class PoseGraph:
     def cross_stats(self):
         r = self.cross_residuals()
         if not r or not self.lat_on:
-            return {"sightings": len(self.cross), "lattice": False}
+            return {"sightings": len(self.cross), "lattice": False, "why": getattr(self, "lattice_rejected", None)}
         q = lambda v: {"median": round(float(np.median(v)), 4), "p95": round(float(np.percentile(v, 95)), 4),
                        "max": round(float(np.max(v)), 4), "n": int(len(v))} if len(v) else None
         held = [np.hypot(*e) for h, _, e in r if h]

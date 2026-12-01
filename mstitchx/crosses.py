@@ -224,10 +224,13 @@ class Lattice:
         r = np.hypot(D[..., 0], D[..., 1])
         r[r < 1e-6] = np.inf
         nn = r.min(1)
-        p = float(np.nanmean(self.pitch)) if np.all(np.isfinite(self.pitch)) else float(np.median(nn))
+        known = np.all(np.isfinite(self.pitch))
+        p = float(np.nanmean(self.pitch)) if known else float(np.median(nn))
         if not np.isfinite(p) or p <= 0:
             return False
-        v = D[(r > 0.75 * p) & (r < 1.25 * p)]
+        # with the drawing's pitch, only pairs of crosses a pitch apart (within 2 %) say where the lattice is
+        tol = 0.02 if known else 0.25
+        v = D[(r > (1 - tol) * p) & (r < (1 + tol) * p)]
         if not len(v):
             return False
         t4 = np.arctan2(v[:, 1], v[:, 0]) * 4
