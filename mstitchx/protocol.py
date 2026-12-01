@@ -104,6 +104,16 @@ class Server:
             if self.worker is None:
                 self.worker = threading.Thread(target=self._work, daemon=True)
                 self.worker.start()
+        elif t == "retake?":
+            # after the snake: which frames to take again on the pass back (answered in order, after every frame
+            # sent before this question is stitched)
+            if self.st is None:
+                self.send({"type": "retake", "frames": []})
+                return
+            if self.worker is None:
+                self._answer_retake()
+            else:
+                self.q.put(("retake?", None))
         elif t in ("pause", "resume"):
             self.paused = t == "pause"
         elif t in ("finish", "stop"):
@@ -169,6 +179,9 @@ class Server:
             if item is None:
                 return
             f, fut = item
+            if f == "retake?":
+                self._answer_retake()
+                continue
             try:
                 fut.result()                         # pixels read (kept on the frame until stitched)
                 self.st.add(f)
@@ -177,6 +190,9 @@ class Server:
                 continue
             self._flags()
             done = len(self.st.graph.nodes)
+            if done and done % 25 == 0 and done != getattr(self, "_logged_at", 0):
+                self._logged_at = done
+                self._log_summary(f"{done} frames")
             if done % 5 == 0:
                 g = self.st.graph
                 m = self.st.matcher
@@ -192,13 +208,34 @@ class Server:
                 self.t_last_preview = time.time()
                 self.send({"type": "preview", "map": str(Path(self.args["out"]) / "preview")})
 
+    def _answer_retake(self):
+        self.st.solve()
+        w = self.st.wanted()
+        self._log_summary("after the snake" if not self.st.retakes else "after the pass back")
+        self.send({"type": "retake", "frames": w})
+
+    def _log_summary(self, when):
+        """one line for the operator's log: how well the stitch goes"""
+        s = self.st.summary()
+        n = max(s["frames"], 1)
+        bm = ", ".join(f"{k} {v}" for k, v in sorted(s["by_method"].items())) or "-"
+        line = (f"{when}: {s['held']}/{s['frames']} held by pictures ({100 * s['held'] / n:.0f} %), "
+                f"{s['stage_only']} on the stage alone, {s['soft']} soft"
+                + (f", {s['replaced']} replaced by retakes" if s["replaced"] else "")
+                + f"; pairs {s['pairs_ok']} accepted ({bm}), {s['pairs_rejected']} rejected; islands {s['islands']}"
+                + (f"; pairs agree to {s['rms_um']:.3f} um rms" if isinstance(s.get("rms_um"), (int, float)) else "")
+                + (f"; crosses {s['crosses']}" if s.get("crosses") else "")
+                + f"; {s['s_prep'] + s['s_match']:.2f} s/frame (prep {s['s_prep']:.2f}, match {s['s_match']:.2f}), solves {s['s_solve']:.0f} s, {self.q.qsize()} behind")
+        self.send({"type": "log", "msg": line})
+
     def _flags(self):
         """new flags -> MControl: a frame placed by the stage alone or soft asks for its region again; exposure
         out of range asks for another exposure"""
         st = self.st
         while st.requests:
             op, args = st.requests.pop(0)
-            self.request(op, **args)
+            if op != "reshoot":
+                self.request(op, **args)
         # a frame still tied to nothing when two rows' worth of frames came after it: its region again
         flagged = {k for k, _ in st.flags}
         for k in st.unheld(older_than=40):
@@ -214,8 +251,7 @@ class Server:
             half = np.abs(st.M) @ np.array([st.w, st.h]) / 2
             region = [float(c[0] - half[0]), float(c[1] - half[1]), float(c[0] + half[0]), float(c[1] + half[1])]
             self.send({"type": "flag", "frame": key, "region": region, "reason": why})
-            if "stage alone" in why or "soft" in why:
-                self.request("reshoot", region=region, why=why)
+            # no "reshoot" asked: MControl takes these again itself on the pass back along the snake
 
 
 def serve(inp, out):

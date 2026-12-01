@@ -126,7 +126,9 @@ class OnlineStitcher:
         self.sharp = deque(maxlen=50)
         self.sharp_drop = sharp_drop
         self.soft: list = []
-        self.flags: list = []          # (key, reason): to the reshoot queue
+        self.flags: list = []          # (key, reason): frames that did not come right
+        self.retakes: dict = {}        # original key -> [keys of its retakes] (MControl's pass back along the snake)
+        self.replaced: set = set()     # originals a held retake stands in for: out of the map and the counts
         self.requests: list = []       # (op, args): asked of MControl (exposure, ...)
         from collections import OrderedDict
         self.half_grey = OrderedDict()
@@ -167,7 +169,63 @@ class OnlineStitcher:
         older_than frames (their neighbours may still come)"""
         h = self.graph.held()
         nodes = self.graph.nodes
-        return [n.key for i, n in enumerate(nodes[:max(0, len(nodes) - older_than)]) if not h[i]]
+        return [n.key for i, n in enumerate(nodes[:max(0, len(nodes) - older_than)]) if not h[i] and n.key not in self.replaced]
+
+    def supersede(self):
+        """an original that was bad (on the stage alone, or soft) gives way to a retake of it that is held by the
+        pictures (and sharp): out of the map, its flags gone"""
+        if not self.retakes:
+            return
+        h = self.graph.held()
+        idx = self.graph.index
+        soft = set(self.soft)
+        for orig, takes in self.retakes.items():
+            if orig in self.replaced or orig not in idx:
+                continue
+            good = [k for k in takes if k in idx and h[idx[k]] and k not in soft]
+            bad = (not h[idx[orig]]) or orig in soft
+            # a good retake stands in for a bad original; retakes no better than the original are dropped (one
+            # place counts once)
+            drop = [orig] if (good and bad) else ([k for k in takes if k in idx and k not in good] if bad else [])
+            for k in drop:
+                self.replaced.add(k)
+                if self.canvas is not None and k in self.canvas.frames:
+                    x = self.canvas.frames.pop(k)
+                    self.canvas.soft.discard(k)
+                    half = self.canvas.half
+                    self.canvas.mark_box((x[0] - half[0], x[1] - half[1], x[0] + half[0], x[1] + half[1]))
+        self.flags = [f for f in self.flags if f[0] not in self.replaced]
+
+    def wanted(self) -> list:
+        """frames to take again on the pass back: on the stage alone (no picture ties them) or soft, and not
+        stood in for by a good retake. [{id, why, x, y}]"""
+        self.supersede()
+        soft = set(self.soft) - self.replaced
+        out = []
+        for k in self.unheld():
+            out.append((k, "no pair accepted: placed by the stage alone"))
+        for k in soft:
+            if k not in {o[0] for o in out}:
+                out.append((k, "soft: out of focus against its neighbours"))
+        return [{"id": int(k), "why": w, "x": float(self.stage_of[k][0]), "y": float(self.stage_of[k][1])} for k, w in out if k in self.stage_of]
+
+    def summary(self) -> dict:
+        """what the log says every few frames: how well it goes"""
+        g = self.graph
+        n = len(g.nodes)
+        h = g.held() if n else np.zeros(0, bool)
+        keys = [nd.key for nd in g.nodes]
+        live = [i for i, k in enumerate(keys) if k not in self.replaced]
+        ok = sum(e.state == "ok" for e in g.edges)
+        rej = sum(e.state == "rejected" for e in g.edges)
+        meth = {k: v for k, v in (g.stats.get("pairs_by_method") or {}).items() if v}
+        r = [e.resid_px for e in g.edges if e.state == "ok" and np.isfinite(e.resid_px)]
+        rms = float(np.sqrt(np.mean(np.square(r)))) * self.s if r else None
+        return {"frames": len(live), "held": int(sum(h[i] for i in live)), "stage_only": int(sum(not h[i] for i in live)),
+                "soft": len(set(self.soft) - self.replaced), "replaced": sum(k in self.retakes for k in self.replaced), "pairs_ok": ok, "pairs_rejected": rej,
+                "by_method": meth, "islands": g.stats.get("islands"), "rms_um": rms,
+                "s_match": round(self.t_match / max(n, 1), 3), "s_prep": round(self.t_prep / max(n, 1), 3),
+                "s_solve": round(self.t_solve, 1), "crosses": (g.stats.get("crosses") or {}).get("nodes")}
 
     def _exposure_check(self, key, meta, img=None, sat=None, med=None, top=None):
         """over- or under-exposed (criterion: stable under wrong exposure): asked to fix, not silently used.
@@ -479,6 +537,8 @@ class OnlineStitcher:
                 self._canvas_gpu()
         self.stage_of[frame.id] = np.asarray(m["xyz_um"][:2], float)
         self.frames[key] = frame
+        if m.get("retake_of") is not None:
+            self.retakes.setdefault(int(m["retake_of"]), []).append(key)
         if self.prep is not None:
             bits = int(m.get("bits") or self.bits or 12)
             sat, med, top = self.prep.stats(img, bits)
@@ -612,17 +672,9 @@ class OnlineStitcher:
             fut.result()
         st = self.solve()           # a second pass with the disowned pairs settled; every frame's objects in
         tr = time.perf_counter()
-        # an object no frame saw whole (cut by every frame's edge) but small enough for one: a frame centred on it
-        half = np.abs(self.M) @ np.array([self.w, self.h]) / 2
-        for grp in self.registry.groups:
-            if grp.owner is not None:
-                continue
-            b = grp.box
-            if b[2] - b[0] > 1.6 * half[0] or b[3] - b[1] > 1.6 * half[1]:
-                continue                                  # larger than a frame holds: cut by seams as usual
-            c = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
-            self.requests.append(("reshoot", {"region": [c[0] - half[0], c[1] - half[1], c[0] + half[0], c[1] + half[1]],
-                                              "why": "an object never whole in a frame: one centred on it"}))
+        # no frames asked for off the snake (an object cut by every frame stays cut by a seam): MControl retakes
+        # only along the scan's own path, before the finish
+        self.supersede()
         flagged = {k for k, _ in self.flags}
         for k in self.unheld():
             if k not in flagged:
