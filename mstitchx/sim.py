@@ -167,6 +167,8 @@ def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stag
                           "flip_y": cam.flip_y, "bits": cam.bits, "matrix": cam.matrix().tolist()},
                "stage": {"motor_um": motor, "reported_sigma_um": stage.reported_sigma_um, "encoder": False,
                          "backlash_max_um": 5.0, "latency_ms": 150.0},
+               # what MControl passes from the sample's drawing: the crosses' pitch and size
+               "drawing": {"pitch": [world.crosses_pitch, world.crosses_pitch], "arm_um": 5.0, "width_um": 0.25},
                "plan": {"area": list(area), "col_step_um": plan.col_step, "row_step_um": plan.row_step,
                         "one_way": one_way, "passes": passes},
                "source": "mstitchx.sim", "seed": seed}

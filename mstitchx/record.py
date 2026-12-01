@@ -60,6 +60,12 @@ class Frame:
             self.pixels = px
         return px
 
+    def raw(self) -> np.ndarray:
+        """the sensor's own pixels (a Bayer mosaic stays a mosaic): for the map's colour"""
+        if self.path is not None:
+            return np.load(self.path)
+        return self.pixels
+
     def forget(self):
         """drop the pixels held in memory, if the file can give them again"""
         if self.path is not None:

@@ -59,6 +59,8 @@ class GpuMatcher:
         self.stats = {"pairs": 0, "found_by_network": 0, "network_missed": 0, "track_obs": 0, "tracks": 0}
         self.info = info(self.dev)
         self.profile = None                  # {step: seconds} when set to a dict (mstitchx gpu)
+        self.keep_corr = False               # keep each pair's correspondences (for `mstitchx explain`)
+        self.corr = {}                       # (ka, kb) -> (pa, pb, members of the voted group)
 
     def _tick(self, name, t):
         """with profiling on: wait for the card, add the time since t to the step, return now"""
@@ -110,6 +112,8 @@ class GpuMatcher:
                 g = vote(pa - pb, priors[i], jobs[i][4], self.inlier_px)
                 if g and g[0][0] >= self.min_inliers:
                     found[i] = g
+                if self.keep_corr:
+                    self.corr[(jobs[i][0], jobs[i][1])] = (pa, pb, g[0][2] if g else np.zeros(len(pa), bool))
         # phase correlation: round the network's answer, or over the whole reach
         d0s, rad = [], []
         for i, j in enumerate(jobs):

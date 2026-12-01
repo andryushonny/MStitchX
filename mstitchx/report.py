@@ -24,12 +24,38 @@ def _q(v):
     return {"n": int(len(v)), "median": float(np.median(v)), "p95": float(np.percentile(v, 95)), "max": float(v.max())}
 
 
+def acceptance(g: dict, flags) -> dict:
+    """the gate: what must hold for the map to be used for lithography (thresholds preliminary)"""
+    checks = []
+    cr = g.get("crosses") or {}
+    if cr.get("lattice"):
+        h = cr.get("held_out_um") or {}
+        if h:
+            checks.append(("held-out crosses p95 <= 0.1 um", h.get("p95", 9) <= 0.1, h.get("p95")))
+        s = cr.get("same_cross_in_frames_um") or {}
+        if s:
+            checks.append(("one cross in several frames: spread p95 <= 0.1 um", s.get("p95", 9) <= 0.1, s.get("p95")))
+        checks.append(("no cross off its node", cr.get("misplaced", 1) == 0, cr.get("misplaced")))
+        if cr.get("scale_ppm_vs_drawing") is not None:
+            checks.append(("scale vs the drawing within 300 ppm", abs(cr["scale_ppm_vs_drawing"]) <= 300, cr["scale_ppm_vs_drawing"]))
+    else:
+        checks.append(("crosses on a lattice (the ruler)", False, "no lattice: too few crosses"))
+    for k, c in (g.get("cycles") or {}).items():
+        checks.append((f"{k} cycles: pairs as good as they say (sigma scale <= 2)", c["sigma_scale"] <= 2.0, c["sigma_scale"]))
+    stage_only = sum("stage alone" in w for _, w in flags)
+    checks.append(("no frame on the stage alone", stage_only == 0, stage_only))
+    checks.append(("one piece (islands == 1)", g.get("islands", 9) == 1, g.get("islands")))
+    return {"pass": all(c[1] for c in checks), "checks": [{"check": c[0], "ok": bool(c[1]), "value": c[2]} for c in checks]}
+
+
 def build(stitcher, recording=None, world=None) -> dict:
     g = stitcher.graph
     s = stitcher.s
     rep = {"graph": g.stats, "matcher": getattr(stitcher.matcher, "name", "?"),
            "timing_s": {"match": round(stitcher.t_match, 3), "solve": round(stitcher.t_solve, 3)},
-           "frames": len(g.nodes), "soft": len(stitcher.soft), "flags": len(stitcher.flags)}
+           "frames": len(g.nodes), "soft": len(stitcher.soft), "flags": len(stitcher.flags),
+           "acceptance": acceptance(g.stats, stitcher.flags),
+           "objects": stitcher.registry.stats() if getattr(stitcher, "registry", None) else None}
     by_kind = {}
     for e in g.edges:
         by_kind.setdefault(e.kind, {"ok": 0, "rejected": 0, "doubtful": 0, "resid_px": []})
@@ -123,6 +149,12 @@ def text(rep) -> str:
         r = v["resid_px"]
         out.append(f"  pairs {k}: ok {v['ok']}, rejected {v['rejected']}, doubtful {v['doubtful']}; residual median "
                    f"{r.get('median', float('nan')):.4f} px, p95 {r.get('p95', float('nan')):.4f}")
+    a = rep.get("acceptance")
+    if a:
+        out.append("  acceptance: " + ("PASS" if a["pass"] else "NOT YET") + "; " +
+                   "; ".join(f"{'ok' if c['ok'] else 'NO'} {c['check']} ({c['value']})" for c in a["checks"]))
+    if rep.get("objects"):
+        out.append(f"  objects: {json.dumps(rep['objects'])}")
     t = rep.get("truth")
     if t:
         f = lambda q, u: f"median {q['median']:.4f}, p95 {q['p95']:.4f}, max {q['max']:.4f} {u} (n {q['n']})" if q.get("n") else "-"
@@ -132,3 +164,23 @@ def text(rep) -> str:
         if "lengths_across_rows_um" in t:
             out.append(f"  lengths across rows: {f(t['lengths_across_rows_um'], 'um')}; angles: {f(t['angles_across_rows_deg'], 'deg')}")
     return "\n".join(out)
+
+
+def manifest_extra(stitcher) -> dict:
+    """what MControl reads from a map's manifest: the quality block (MStitch's names, so the card shows it) and,
+    when the sample's lattice is known, where the map's pixels are on the drawing"""
+    g = stitcher.graph
+    cr = g.stats.get("crosses") or {}
+    out = {"acceptance": acceptance(g.stats, stitcher.flags)}
+    if cr.get("lattice"):
+        h = cr.get("held_out_um") or {}
+        out["quality"] = {"bundle_loo_median_um": h.get("median"), "bundle_loo_max_um": h.get("max"),
+                          "bundle_crosses": cr.get("nodes"), "bundle_numbering": stitcher.lattice.numbering,
+                          "crosses": cr}
+        L = stitcher.lattice
+        if L.A is not None and stitcher.canvas is not None and stitcher.canvas.origin is not None:
+            # stage P = O + S Ainv D  ->  D = (S Ainv)^-1 (P - O); map pixel k -> stage (MStitch convention)
+            O, ax, ay = g.lat[:2], g.lat[2], g.lat[3]
+            T = np.linalg.inv(np.array([[ax, -ay], [ay, ax]]) @ L.Ainv)
+            out["stage_to_drawing_fitted"] = np.c_[T, -T @ O].tolist()
+    return out

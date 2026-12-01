@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
+
+import numpy as np
 import sys
 import time
 from pathlib import Path
@@ -47,6 +49,12 @@ def main(argv=None):
     sl.add_argument("--every", type=int, default=1)
     sl.add_argument("--out", type=Path, required=True)
     sub.add_parser("gpu", help="the card and a quick benchmark")
+    ex = sub.add_parser("explain", help="why two frames were put where they are: a picture per pair")
+    ex.add_argument("rec", type=Path)
+    ex.add_argument("--pair", type=int, nargs=2, action="append", required=True, metavar=("A", "B"))
+    ex.add_argument("--matcher", default="neural")
+    ex.add_argument("--profile", type=Path, default=None)
+    ex.add_argument("--out", type=Path, required=True)
     tm = sub.add_parser("to-mcontrol", help="a recording written as a MControl scan folder (for MStitch)")
     tm.add_argument("rec", type=Path)
     tm.add_argument("out", type=Path)
@@ -99,7 +107,8 @@ def main(argv=None):
         rep["frames_per_s"] = round(len(st.graph.nodes) / max(wall, 1e-9), 2)
         a.out.mkdir(parents=True, exist_ok=True)
         if st.canvas is not None:
-            st.canvas.save(a.out / "map", doubt=[[k, why] for k, why in st.flags])
+            from . import report as _rep
+            st.canvas.save(a.out / "map", doubt=[[k, why] for k, why in st.flags], extra=_rep.manifest_extra(st))
         (a.out / "report.json").write_text(json.dumps(rep, indent=1, default=float))
         from .slice import save_poses
         save_poses(st, a.out / "poses.json")
@@ -108,6 +117,10 @@ def main(argv=None):
     elif a.cmd == "slice":
         from .slice import build
         print(json.dumps(build(a.rec, a.run, a.region, a.umpp, a.every, a.out), indent=1))
+    elif a.cmd == "explain":
+        from .explain import explain_pairs
+        for p, mt in explain_pairs(a.rec, [tuple(x) for x in a.pair], a.matcher, a.out, a.profile):
+            print(p, "accepted" if mt.ok else "rejected", np.round(mt.d, 3).tolist())
     elif a.cmd == "to-mcontrol":
         from .compare import to_mcontrol
         print(to_mcontrol(a.rec, a.out))

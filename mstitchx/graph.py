@@ -39,6 +39,8 @@ class Edge:
     alt_d: np.ndarray | None = None
     resid_px: float = np.nan
     why: str = ""
+    diag: dict | None = None
+    cov_scale: float = 1.0     # from the cycles: how much worse than its formal covariance this kind measures
 
 
 @dataclass
@@ -75,6 +77,12 @@ class PoseGraph:
         self.sig_t_um = None           # measured scatter of track observations
         self.dev = dev
         self.stats: dict = {}
+        # crosses on their lattice: sightings (node index, u px, Dq um, held out, (i, j)); the lattice P = O + S Dq
+        self.cross: list = []
+        self.lat = np.array([0.0, 0.0, 1.0, 0.0])    # Ox, Oy, ax, ay (S = [[ax, -ay], [ay, ax]])
+        self.lat_on = False
+        self.sig_c = None
+        self.design_scale = None
 
     @property
     def b(self):
@@ -92,7 +100,8 @@ class PoseGraph:
 
     def add_edge(self, ka, kb, match, kind) -> Edge:
         e = Edge(self.index[ka], self.index[kb], np.asarray(match.d, float), np.asarray(match.cov, float), kind,
-                 match.ncc, match.method, "ok" if match.ok else "rejected", match.alt_d, why=match.why)
+                 match.ncc, match.method, "ok" if match.ok else "rejected", match.alt_d, why=match.why,
+                 diag=dict(match.diag or {}))
         if match.ok and match.ambiguous:
             e.state = "doubtful"
         self.edges.append(e)
@@ -126,7 +135,9 @@ class PoseGraph:
         E = len(use)
         # pairs, whitened: L with L^T L = (M C M^T)^-1
         if E:
-            C = np.einsum("ij,ejk,lk->eil", self.M, np.array([e.cov for e in use]), self.M) + np.eye(2) * 1e-8
+            if _depth == 0:
+                self.cycles = self.cycle_check(use)
+            C = np.einsum("ij,ejk,lk->eil", self.M, np.array([e.cov * e.cov_scale for e in use]), self.M) + np.eye(2) * 1e-8
             Lw = np.linalg.cholesky(np.linalg.inv(C)).transpose(0, 2, 1)
             md = np.einsum("ij,ej->ei", self.M, np.array([e.d for e in use]))
             ea = np.array([e.a for e in use], int)
@@ -146,11 +157,30 @@ class PoseGraph:
         ok_ = np.array(self.obs_k, int)[osel] if osel.any() else np.zeros(0, int)
         Mu = (np.array(self.obs_u)[osel] - self._centre()) @ self.M.T if osel.any() else np.zeros((0, 2))
         T = len(ok_tracks)
-        nl = nb + 4
+        nlat = nb + 4
+        nl = nb + 8
         nun = nl + 2 * T
         x = np.zeros(nun)
         x[:nb] = np.concatenate([n.x for n in self.nodes])
-        x[nb:nl] = self.B.T.reshape(-1)          # bx (2), by (2)
+        x[nb:nlat] = self.B.T.reshape(-1)        # bx (2), by (2)
+        # crosses: the fitted ones (not held out) on nodes seen at least once
+        cf = [c for c in self.cross if not c[3]]
+        self.lat_on = len({c[4] for c in cf}) >= 2
+        if cf:
+            ck = np.array([c[0] for c in cf], int)
+            cMu = np.array([c[1] for c in cf]) @ self.M.T - self._centre() @ self.M.T
+            cD = np.array([c[2] for c in cf])
+        else:
+            ck, cMu, cD = np.zeros(0, int), np.zeros((0, 2)), np.zeros((0, 2))
+        if self.lat_on and not np.any(self.lat[:2]):
+            # warm start: the lattice through the crosses where the frames are now (linear least squares)
+            P = np.stack([x[2 * ck], x[2 * ck + 1]], 1) + cMu
+            Aq = np.zeros((2 * len(ck), 4))
+            Aq[0::2] = np.stack([np.ones(len(ck)), np.zeros(len(ck)), cD[:, 0], -cD[:, 1]], 1)
+            Aq[1::2] = np.stack([np.zeros(len(ck)), np.ones(len(ck)), cD[:, 1], cD[:, 0]], 1)
+            self.lat = np.linalg.lstsq(Aq, P.reshape(-1), rcond=None)[0]
+        x[nlat:nl] = self.lat
+        sig_c = self.sig_c or 0.05
         inv_tr = {v: k for k, v in ok_tracks.items()}
         if T:
             # landmarks: warm start, else the mean of their observations
@@ -168,6 +198,7 @@ class PoseGraph:
         sk = np.array([n.s for n in self.nodes])
         w_e = np.ones(E)
         w_o = np.ones(len(ot))
+        w_c = np.ones(len(ck))
         z = np.zeros(E)
         rows_I, rows_C, rows_R = [], [], []
 
@@ -199,6 +230,20 @@ class PoseGraph:
                           np.stack([np.full(len(ot), 1.0), np.full(len(ot), -1.0), np.zeros(len(ot)), np.zeros(len(ot))], 1) / sig_t,
                           -Mu[:, r] / sig_t)
                     W.append(w_o)
+            # crosses on the lattice: x_k + Mu - O - S Dq = 0
+            if self.lat_on:
+                n_ = len(ck)
+                block(np.stack([2 * ck, np.full(n_, nlat), np.full(n_, nlat + 2), np.full(n_, nlat + 3)], 1),
+                      np.stack([np.ones(n_), -np.ones(n_), -cD[:, 0], cD[:, 1]], 1) / sig_c, -cMu[:, 0] / sig_c)
+                W.append(w_c)
+                block(np.stack([2 * ck + 1, np.full(n_, nlat + 1), np.full(n_, nlat + 2), np.full(n_, nlat + 3)], 1),
+                      np.stack([np.ones(n_), -np.ones(n_), -cD[:, 1], -cD[:, 0]], 1) / sig_c, -cMu[:, 1] / sig_c)
+                W.append(w_c)
+            # the lattice weakly (keeps it determined with no crosses)
+            block(np.array([[nlat, 0, 0, 0], [nlat + 1, 0, 0, 0], [nlat + 2, 0, 0, 0], [nlat + 3, 0, 0, 0]]),
+                  np.array([[1e-6, 0, 0, 0], [1e-6, 0, 0, 0], [1.0, 0, 0, 0], [1.0, 0, 0, 0]]),
+                  np.array([1e-6 * self.lat[0], 1e-6 * self.lat[1], 1.0, 0.0]))
+            W.append(np.ones(4))
             # the backlash ~ 0 (weakly); anchors
             block(np.array([[nb + j, 0, 0, 0] for j in range(4)]), np.array([[1.0 / self.sig_b, 0, 0, 0]] * 4), np.zeros(4))
             W.append(np.ones(4))
@@ -230,11 +275,24 @@ class PoseGraph:
                 w_new = 1.0 / (1.0 + (rn / sig_t / self.c) ** 2)
                 changed |= np.max(np.abs(w_new - w_o)) > 1e-3
                 w_o = w_new
+            if self.lat_on:
+                L_ = x[nlat:nl]
+                Pq = np.stack([L_[0] + L_[2] * cD[:, 0] - L_[3] * cD[:, 1], L_[1] + L_[3] * cD[:, 0] + L_[2] * cD[:, 1]], 1)
+                rc = np.hypot(*(np.stack([x[2 * ck], x[2 * ck + 1]], 1) + cMu - Pq).T)
+                sc_new = max(float(np.median(rc)) / 1.1774, 0.01)
+                changed |= abs(sc_new - sig_c) > 0.05 * sig_c
+                sig_c = sc_new
+                wc_new = 1.0 / (1.0 + (rc / sig_c / self.c) ** 2)
+                changed |= np.max(np.abs(wc_new - w_c)) > 1e-3
+                w_c = wc_new
             if not changed:
                 break
         for k, n in enumerate(self.nodes):
             n.x = x[2 * k:2 * k + 2].copy()
-        self.B = x[nb:nl].reshape(2, 2).T.copy() if self.fit_backlash else np.zeros((2, 2))
+        self.B = x[nb:nlat].reshape(2, 2).T.copy() if self.fit_backlash else np.zeros((2, 2))
+        if self.lat_on:
+            self.lat = x[nlat:nl].copy()
+            self.sig_c = sig_c
         if T:
             Lm = x[nl:].reshape(T, 2)
             for j in range(T):
@@ -269,6 +327,9 @@ class PoseGraph:
             if e.state == "ok":
                 deg[e.a] += 1
                 deg[e.b] += 1
+        for c in self.cross:
+            if not c[3]:
+                deg[c[0]] += 1
         cut = 0
         if _depth < 3:
             for k in np.flatnonzero((dn > lim) & (deg <= 2) & (deg > 0)):
@@ -285,12 +346,127 @@ class PoseGraph:
                       "backlash_um": self.B[:, 0].round(4).tolist(),
                       "backlash_um_by_axis": {"x": self.B[:, 0].round(4).tolist(), "y": self.B[:, 1].round(4).tolist()},
                       "stage_scatter_um": round(sig_hat, 4),
+                      "cycles": getattr(self, "cycles", {}),
+                      "pairs_by_method": self.method_counts(),
+                      "crosses": self.cross_stats(),
                       "rejected_by_stage": sum(e.why.startswith("stage:") for e in self.edges),
                       "tracks": T, "track_obs": int(len(ot)),
                       "track_sigma_px": round(sig_t / s_px, 4) if T else None,
                       "track_frames_mean": round(len(ot) / T, 2) if T else None,
                       "islands": self.islands()}
         return self.stats
+
+    def cycle_check(self, use):
+        """The self-check without a truth: around every triangle of accepted pairs (a -> b -> c -> a) the shifts
+        must add to zero. How far they miss, against what their covariances predict (z^2 ~ chi^2 with 2
+        degrees of freedom, median 1.386), says how good each kind of pair really is in this scan: the
+        covariances of that kind are scaled by it (never below 1) before the solve."""
+        D = {}
+        for e in use:
+            D[(e.a, e.b)] = (e.d, e.cov, e)
+        adj = {}
+        for (a, b) in D:
+            adj.setdefault(a, set()).add(b)
+            adj.setdefault(b, set()).add(a)
+
+        def get(a, b):
+            if (a, b) in D:
+                d, c, e = D[(a, b)]
+                return d, c, e
+            d, c, e = D[(b, a)]
+            return -d, c, e
+        z2 = {}
+        for a in adj:
+            for b in adj[a]:
+                if b <= a:
+                    continue
+                for c in adj[a] & adj[b]:
+                    if c <= b:
+                        continue
+                    dab, cab, eab = get(a, b)
+                    dbc, cbc, ebc = get(b, c)
+                    dac, cac, eac = get(a, c)
+                    clo = dab + dbc - dac
+                    C = cab + cbc + cac
+                    try:
+                        zz = float(clo @ np.linalg.solve(C, clo))
+                    except np.linalg.LinAlgError:
+                        continue
+                    kinds = {eab.kind, ebc.kind, eac.kind}
+                    key = "row" if kinds == {"row"} else "across"
+                    z2.setdefault(key, []).append((zz, (eab, ebc, eac), float(np.hypot(*clo))))
+        out, fk = {}, {}
+        for key, v in z2.items():
+            zs = np.array([t[0] for t in v])
+            fk[key] = max(float(np.median(zs) / 1.386), 1.0) if len(zs) >= 5 else 1.0
+            out[key] = {"triangles": len(v), "closure_px_median": round(float(np.median([t[2] for t in v])), 4),
+                        "closure_px_p95": round(float(np.percentile([t[2] for t in v], 95)), 4),
+                        "sigma_scale": round(float(np.sqrt(fk[key])), 3)}
+        for e in use:
+            e.cov_scale = fk.get("row" if e.kind == "row" else "across", fk.get("row", 1.0))
+        return out
+
+    def cross_residuals(self):
+        """every sighting's distance (um) from its node on the fitted lattice: (held out?, node, residual 2-vector)"""
+        if not self.cross:
+            return []
+        O, ax, ay = self.lat[:2], self.lat[2], self.lat[3]
+        c0 = self._centre()
+        out = []
+        for k, u, D, held, node in self.cross:
+            P = self.nodes[k].x + self.M @ (np.asarray(u) - c0)
+            Q = O + np.array([ax * D[0] - ay * D[1], ay * D[0] + ax * D[1]])
+            out.append((held, node, P - Q))
+        return out
+
+    def method_counts(self):
+        """accepted pairs: the network and the phase correlation agreeing (confirmed), the phase correlation
+        alone (the network found nothing, or was steered wrong), the classical matcher (no network asked)"""
+        c = {"confirmed": 0, "phase_correlation_only": 0, "no_network": 0}
+        for e in self.edges:
+            if e.state != "ok":
+                continue
+            dg = e.diag or {}
+            if "network_inliers" in dg and "network" not in dg:
+                c["confirmed"] += 1
+            elif "network" in dg:
+                c["phase_correlation_only"] += 1
+            else:
+                c["no_network"] += 1
+        return c
+
+    def cross_stats(self):
+        r = self.cross_residuals()
+        if not r or not self.lat_on:
+            return {"sightings": len(self.cross), "lattice": False}
+        q = lambda v: {"median": round(float(np.median(v)), 4), "p95": round(float(np.percentile(v, 95)), 4),
+                       "max": round(float(np.max(v)), 4), "n": int(len(v))} if len(v) else None
+        held = [np.hypot(*e) for h, _, e in r if h]
+        fit = [np.hypot(*e) for h, _, e in r if not h]
+        # a node's sightings in different frames: how far apart they put the same cross (seam consistency)
+        by = {}
+        for h, n, e in r:
+            by.setdefault(n, []).append(e)
+        spread = [float(np.max(np.hypot(*(np.array(v) - np.mean(v, 0)).T))) for v in by.values() if len(v) > 1]
+        scale = float(np.hypot(self.lat[2], self.lat[3]))
+        ppm = (scale * self.design_scale - 1) * 1e6 if self.design_scale else None
+        return {"lattice": True, "nodes": len(by), "sightings": len(r), "held_out_um": q(held), "fitted_um": q(fit),
+                "same_cross_in_frames_um": q(spread),
+                "turn_deg": round(float(np.degrees(np.arctan2(self.lat[3], self.lat[2]))), 4),
+                "scale_ppm_vs_drawing": None if ppm is None else round(ppm, 1),
+                "misplaced": int(sum(np.hypot(*e) > 2.0 for _, _, e in r)),
+                "sigma_um": round(float(self.sig_c), 4) if self.sig_c else None}
+
+    def held(self) -> np.ndarray:
+        """per frame: tied to another by an accepted pair or a fitted cross (else it hangs on the stage)"""
+        h = np.zeros(len(self.nodes), bool)
+        for e in self.edges:
+            if e.state == "ok":
+                h[e.a] = h[e.b] = True
+        for c in self.cross:
+            if not c[3]:
+                h[c[0]] = True
+        return h
 
     def islands(self) -> int:
         """groups of frames no accepted pair (or shared track) joins: each hangs on the stage alone"""

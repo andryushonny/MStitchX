@@ -115,9 +115,10 @@ class Server:
                 self.worker = None
             from . import report
             st = self.st.finish()
+            self._flags()
             out = Path(self.args["out"])
             if self.st.canvas is not None:
-                self.st.canvas.save(out, doubt=[[k, why] for k, why in self.st.flags])
+                self.st.canvas.save(out, doubt=[[k, why] for k, why in self.st.flags], extra=report.manifest_extra(self.st))
             rep = report.build(self.st)
             (out / "mstitchx_report.json").write_text(json.dumps(rep, indent=1, default=float))
             from .slice import save_poses
@@ -162,8 +163,17 @@ class Server:
                 self.send({"type": "preview", "map": str(Path(self.args["out"]) / "preview")})
 
     def _flags(self):
-        """new flags -> MControl: a frame placed by the stage alone or soft asks for its region again"""
+        """new flags -> MControl: a frame placed by the stage alone or soft asks for its region again; exposure
+        out of range asks for another exposure"""
         st = self.st
+        while st.requests:
+            op, args = st.requests.pop(0)
+            self.request(op, **args)
+        # a frame still tied to nothing when two rows' worth of frames came after it: its region again
+        flagged = {k for k, _ in st.flags}
+        for k in st.unheld(older_than=40):
+            if k not in flagged:
+                st.flags.append((k, "no pair accepted: placed by the stage alone"))
         for key, why in st.flags:
             if key in self.flagged:
                 continue
