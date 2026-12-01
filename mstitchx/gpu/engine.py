@@ -24,7 +24,7 @@ import numpy as np
 
 from ..match.base import Match, not_fixed, verdict
 from . import budget, device, info, setup
-from .measure import lk, ncc_int, ncc_many, patch_lk, phase_corr, quarters, templates
+from .measure import fine_ratio, lk, ncc_int, ncc_many, patch_lk, phase_corr, quarters, templates
 from .store import FrameStore
 
 
@@ -207,6 +207,8 @@ class GpuMatcher:
                     diag["network"] = "missed: phase correlation over the stage's reach"
                 m = verdict(self.name, d[k], cov[k], nref[k][0], spread[k], alts[k][0], alts[k][1], npxs[i],
                             self.min_ncc, self.max_spread, diag)
+                if m.ok:
+                    m.diag["fine_ratio"] = fine_ratio(As[i], Bs[i], d[k])
                 res[i] = (jobs[i][0], jobs[i][1], m, jobs[i][2])
                 if chain:
                     self.stats["pairs"] += 1

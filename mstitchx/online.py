@@ -111,8 +111,15 @@ class OnlineStitcher:
         self.cross_seen = {}           # key -> [(u, v)] cross centres in the frame (px)
         self.graph.design_scale = self.lattice.design_scale()
         self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s, load=self._colour, registry=self.registry) if canvas else None
+        self.prep = None
         if self.engine and getattr(matcher, "store", None) is not None:
+            # the card does everything to a frame before matching it (and draws the map): the CPU reads files,
+            # labels the object masks, refines a few cross candidates on small crops, keeps the books
+            from .gpu.frameprep import FramePrep
+            self.prep = FramePrep(matcher.dev)
             matcher.store.load = self._grey
+            if self.canvas is not None:
+                self._canvas_gpu()
         self.prepared = {}             # key -> band-passed image (for the classical matcher)
         self.images = {}
         self.rows: dict = {}           # (pass, row) -> [keys in arrival order]
@@ -125,6 +132,8 @@ class OnlineStitcher:
         self.half_grey = OrderedDict()
         self.n = 0
         self.t_match = 0.0
+        self.t_prep = 0.0
+        self.t_render = 0.0
         self.t_solve = 0.0
         self.fov = np.abs(self.M) @ np.array([self.w, self.h])
         # the optics' own pattern (vignetting, dust on the optics: the same pixel in every frame) out, before
@@ -134,6 +143,19 @@ class OnlineStitcher:
         self.flat_frames = flat_frames
         self.stage_of = {}
         self.held = []
+
+    def _canvas_gpu(self):
+        if self.prep is not None and self.canvas is not None:
+            from .gpu.render import GpuRender
+            self.canvas.gpu = GpuRender(self.prep, self._raw_meta)
+
+    def _raw_meta(self, key):
+        f = self.frames[key]
+        return f.raw(), str(f.meta.get("fmt", "")), f.meta.get("bits", self.bits)
+
+    def _grey_t(self, frame):
+        """a frame's grey on the card (flat field out)"""
+        return self.prep.grey(self.prep.upload(frame.raw()), str(frame.meta.get("fmt", "")))
 
     def _radius(self, na, nb):
         if self.b_known or not (min(na.approach) < 0 or min(nb.approach) < 0):
@@ -147,14 +169,15 @@ class OnlineStitcher:
         nodes = self.graph.nodes
         return [n.key for i, n in enumerate(nodes[:max(0, len(nodes) - older_than)]) if not h[i]]
 
-    def _exposure_check(self, key, meta, img):
+    def _exposure_check(self, key, meta, img=None, sat=None, med=None, top=None):
         """over- or under-exposed (criterion: stable under wrong exposure): asked to fix, not silently used.
         Saturated: > 0.5 % of pixels at the top; dark: the median under 6 % of the range. One request per
         direction until the frames come right again."""
-        bits = int(meta.get("bits") or self.bits or (8 if img.max() <= 255 else 12))
-        top = 2.0 ** bits - 1
-        sat = float(np.mean(img >= 0.98 * top))
-        med = float(np.median(img[::4, ::4]))
+        if img is not None:
+            bits = int(meta.get("bits") or self.bits or (8 if img.max() <= 255 else 12))
+            top = 2.0 ** bits - 1
+            sat = float(np.mean(img >= 0.98 * top))
+            med = float(np.median(img[::4, ::4]))
         exp_ms = float(meta.get("exp_us", 20000.0)) / 1000.0
         want = None
         if sat > 0.005:
@@ -240,6 +263,35 @@ class OnlineStitcher:
                     crosses.append((u, v, float(f.z)))
         return objs, crosses
 
+    def _crops(self, g, cands):
+        """small crops round the cross candidates (from the card): the full test runs on them on the CPU"""
+        L = int(0.8 * self.arm_um / self.s)
+        m = 5 * L + 8
+        out = []
+        H, W = g.shape
+        for u, v, z in cands:
+            X0, Y0 = max(0, int(u) - m), max(0, int(v) - m)
+            X1, Y1 = min(W, int(u) + m), min(H, int(v) + m)
+            out.append((X0, Y0, g[Y0:Y1, X0:X1].cpu().numpy(), z, u - X0, v - Y0))
+        return out
+
+    def _detect_from(self, core, grown, crops):
+        objs = objmod.from_masks(core, grown, self.s)
+        crosses = []
+        L = int(0.8 * self.arm_um / self.s)
+        for X0, Y0, crop, z, cu, cv in crops:
+            try:
+                found = find_crosses(crop, self.s, self.arm_um, self.width_um)
+            except Exception:
+                found = []
+            pts = [(f.u + X0, f.v + Y0, float(f.z)) for f in found]
+            if not pts and z >= 8.0:
+                pts = [(cu + X0, cv + Y0, float(z))]
+            for u, v, zz in pts:
+                if all(np.hypot(u - a, v - b) > L for a, b, _ in crosses):
+                    crosses.append((u, v, zz))
+        return objs, crosses
+
     def _objects_ready(self):
         for k, fut in list(self.obj_jobs.items()):
             if fut.done():
@@ -276,11 +328,24 @@ class OnlineStitcher:
         for a_ in range(len(P)):
             if np.any((D[a_] < 1.0) & (fr != fr[a_])):
                 keep[a_] = True
-        sight = [s_ for s_, k_ in zip(sight, keep) if k_]
-        P = P[keep]
-        if not len(P):
+        if not keep.any():
             g.cross = []
             return
+        # the lattice from the confirmed ones; then a cross seen by one frame only counts too when it sits on a
+        # node of that lattice (within 1 um of where the fitted lattice puts the node): a false one almost never does
+        self.lattice.nodes(P[keep])
+        nd_all = self.lattice.nodes(P)
+        if g.lat_on:
+            O, ax, ay = g.lat[:2], g.lat[2], g.lat[3]
+            for a_ in np.flatnonzero(~keep):
+                n_, D_ = nd_all[a_]
+                if n_ is None:
+                    continue
+                Q = O + np.array([ax * D_[0] - ay * D_[1], ay * D_[0] + ax * D_[1]])
+                if np.hypot(*(P[a_] - Q)) < 1.0:
+                    keep[a_] = True
+        sight = [s_ for s_, k_ in zip(sight, keep) if k_]
+        P = P[keep]
         nd = self.lattice.nodes(P)
         g.cross = [[i, u, D, held_out(n), n] for (i, u), (n, D) in zip(sight, nd) if n is not None]
 
@@ -298,7 +363,9 @@ class OnlineStitcher:
         return st
 
     def _grey(self, key):
-        """a frame's grey pixels, flat-fielded, read again from the recording"""
+        """a frame's grey pixels, flat-fielded, read again from the recording (on the card in the GPU path)"""
+        if self.prep is not None:
+            return self._grey_t(self.frames[key])
         img = self.frames[key].image(keep=False).astype(np.float32)
         if self.flat is not None and self.flat.shape == img.shape:
             img = img / np.maximum(self.flat, 0.05)
@@ -371,9 +438,18 @@ class OnlineStitcher:
             self.held.append(frame)
             if len(self.held) < self.flat_frames:
                 return {"key": frame.id, "held": True}
-            imgs = np.array([f.image().astype(np.float32) for f in self.held])
-            flat = np.median(imgs, axis=0)
-            self.flat = (flat / flat.mean()).astype(np.float32)
+            if self.prep is not None:
+                import torch
+                st = torch.stack([self._grey_t(f) for f in self.held])
+                flat = st.median(0).values
+                self.flat = (flat / flat.mean()).cpu().numpy().astype(np.float32)
+                del st
+            else:
+                imgs = np.array([f.image().astype(np.float32) for f in self.held])
+                flat = np.median(imgs, axis=0)
+                self.flat = (flat / flat.mean()).astype(np.float32)
+            if self.prep is not None:
+                self.prep.set_flat(self.flat)
             held, self.held = self.held, []
             out = {}
             for f in held:
@@ -382,29 +458,41 @@ class OnlineStitcher:
         return self._add(frame)
 
     def _add(self, frame) -> dict:
-        img = frame.image(keep=not self.engine).astype(np.float32)
-        if img.shape != (self.h, self.w):
-            # the frames are what they are (binning, ROI): their size wins over the session's
-            self.h, self.w = img.shape
-            self.graph.wh = (self.w, self.h)
-            if self.canvas is not None and not self.canvas.frames:
-                self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s)
-        self.stage_of[frame.id] = np.asarray(frame.meta["xyz_um"][:2], float)
-        if self.flat is not None and self.flat.shape == img.shape:
-            img = img / np.maximum(self.flat, 0.05)
         m = frame.meta
         key = frame.id
+        tp = time.perf_counter()
+        if self.prep is not None:
+            img = self._grey_t(frame)                          # on the card, flat field out
+            shape = tuple(img.shape)
+        else:
+            img = frame.image(keep=True).astype(np.float32)
+            shape = img.shape
+        if shape != (self.h, self.w):
+            # the frames are what they are (binning, ROI): their size wins over the session's
+            self.h, self.w = shape
+            self.graph.wh = (self.w, self.h)
+            if self.canvas is not None and not self.canvas.frames:
+                self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s, load=self._colour, registry=self.registry)
+                self._canvas_gpu()
+        self.stage_of[frame.id] = np.asarray(m["xyz_um"][:2], float)
         self.frames[key] = frame
-        self._exposure_check(key, m, img)
-        if self.engine:
-            # half resolution, recent frames only: the neighbours' finest detail against this frame's (defocus)
-            h2, w2 = img.shape[0] // 2, img.shape[1] // 2
-            self.half_grey[key] = img[:2 * h2, :2 * w2].reshape(h2, 2, w2, 2).mean((1, 3)).astype(np.float32)
-            while len(self.half_grey) > 300:
-                self.half_grey.popitem(last=False)
-        h8, w8 = img.shape[0] // 8, img.shape[1] // 8
-        self.small[key] = img[:8 * h8, :8 * w8].reshape(h8, 8, w8, 8).mean((1, 3))
-        self.obj_jobs[key] = self.pool.submit(self._detect, img)
+        if self.prep is not None:
+            bits = int(m.get("bits") or self.bits or 12)
+            sat, med, top = self.prep.stats(img, bits)
+            self._exposure_check(key, m, sat=sat, med=med, top=top)
+            self.small[key] = self.prep.small(img)
+            core, grown = self.prep.object_masks(img, self.s)
+            cands = self.prep.cross_candidates(img, self.s, self.arm_um, self.width_um)
+            crops = self._crops(img, cands)
+            self.obj_jobs[key] = self.pool.submit(self._detect_from, core, grown, crops)
+        else:
+            if self.flat is not None and self.flat.shape == img.shape:
+                img = img / np.maximum(self.flat, 0.05)
+            self._exposure_check(key, m, img=img)
+            h8, w8 = img.shape[0] // 8, img.shape[1] // 8
+            self.small[key] = img[:8 * h8, :8 * w8].reshape(h8, 8, w8, 8).mean((1, 3))
+            self.obj_jobs[key] = self.pool.submit(self._detect, img)
+        self.t_prep += time.perf_counter() - tp
         t = m.get("t_exp_start")
         t = t / 1e9 if t is not None else time.time()
         if self.t0 is None:
@@ -432,8 +520,8 @@ class OnlineStitcher:
                 self._gain_edge(ka, kb, mt.d)
             if e.state == "ok" and not self.engine:
                 ratios.append(_fine_ratio(self.prepared[ka], self.prepared[kb], mt.d))
-            elif e.state == "ok" and ka in self.half_grey and kb in self.half_grey:
-                ratios.append(_fine_ratio(self.half_grey[ka], self.half_grey[kb], np.asarray(mt.d) / 2))
+            elif e.state == "ok" and "fine_ratio" in (mt.diag or {}):
+                ratios.append(mt.diag["fine_ratio"])
         # soft (out of focus, moved): its finest detail against the same place in its neighbours. It keeps its
         # place in the graph (its position is still measured), but the panorama takes it only where nothing
         # else covers, and its region goes to the reshoot queue
@@ -452,7 +540,9 @@ class OnlineStitcher:
         if self.n % self.solve_every == 0:
             self.solve()
         if self.canvas is not None:
+            tr = time.perf_counter()
             self.canvas.flush(self.preview_tiles)
+            self.t_render += time.perf_counter() - tr
         if self.engine:
             frame.forget()
         return {"key": key, "pairs": len(results), "accepted": sum(r[2].ok for r in results)}
@@ -507,6 +597,7 @@ class OnlineStitcher:
         for fut in self.obj_jobs.values():
             fut.result()
         st = self.solve()           # a second pass with the disowned pairs settled; every frame's objects in
+        tr = time.perf_counter()
         # an object no frame saw whole (cut by every frame's edge) but small enough for one: a frame centred on it
         half = np.abs(self.M) @ np.array([self.w, self.h]) / 2
         for grp in self.registry.groups:
@@ -524,5 +615,6 @@ class OnlineStitcher:
                 self.flags.append((k, "no pair accepted: placed by the stage alone"))
         if self.canvas is not None:
             self.canvas.flush()
+            self.t_render += time.perf_counter() - tr
         self.pool.shutdown()
         return st

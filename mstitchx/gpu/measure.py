@@ -368,3 +368,18 @@ def patch_lk(I, T, gx, gy, p0, r=7, iters=12, tol=1e-3):
     t = T - T.mean(1, keepdim=True)
     ncc = (a * t).sum(1) / torch.sqrt((a * a).sum(1) * (t * t).sum(1)).clamp(min=1e-30)
     return p.cpu().numpy(), ncc.cpu().numpy(), (good & ok.all(1)).cpu().numpy()
+
+
+def fine_ratio(A, B, d) -> float:
+    """B's finest detail over its overlap with A against A's over the same place (defocus, a moved frame):
+    the variance of the Laplacian, band-passed images, integer shift (as online._fine_ratio)"""
+    x0, y0, x1, y1 = overlap_box(A.shape, B.shape, d, inset=4)
+    if x1 - x0 < 32 or y1 - y0 < 32:
+        return 1.0
+    ix, iy = int(round(d[0])), int(round(d[1]))
+    b = B[y0:y1, x0:x1]
+    a = A[y0 + iy:y1 + iy, x0 + ix:x1 + ix]
+    if a.shape != b.shape:
+        return 1.0
+    f = lambda v: (v[1:-1, 1:-1] * 4 - v[:-2, 1:-1] - v[2:, 1:-1] - v[1:-1, :-2] - v[1:-1, 2:]).var()
+    return float(f(b) / f(a).clamp(min=1e-12))

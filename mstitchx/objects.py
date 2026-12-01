@@ -55,6 +55,15 @@ def find(grey: np.ndarray, um_per_px: float, k: float = 3.5, min_um2: float = 0.
     # grown before labelling: the parts of one object (a cross's arms, a crystal's facets) join into one, and
     # the seam keeps margin_um away from every edge
     m = ndimage.binary_dilation(core, iterations=grow)
+    return from_masks(core, m, um_per_px, min_um2)
+
+
+def from_masks(core: np.ndarray, m: np.ndarray, um_per_px: float, min_um2: float = 0.15) -> list[Obj]:
+    """objects from the half-resolution masks (what stands out; the same grown): connected parts of the grown
+    mask, each with its box, mask, size and whether it lies whole in the frame (labelling: on the CPU)"""
+    from scipy import ndimage
+    hh, ww = m.shape
+    s2 = 2 * um_per_px
     lab, n = ndimage.label(m)
     if n == 0:
         return []

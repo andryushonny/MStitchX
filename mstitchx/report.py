@@ -52,7 +52,9 @@ def build(stitcher, recording=None, world=None) -> dict:
     g = stitcher.graph
     s = stitcher.s
     rep = {"graph": g.stats, "matcher": getattr(stitcher.matcher, "name", "?"),
-           "timing_s": {"match": round(stitcher.t_match, 3), "solve": round(stitcher.t_solve, 3)},
+           "timing_s": {"prepare": round(getattr(stitcher, "t_prep", 0.0), 3), "match": round(stitcher.t_match, 3),
+                        "solve": round(stitcher.t_solve, 3), "map": round(getattr(stitcher, "t_render", 0.0), 3),
+                        "device": getattr(stitcher.matcher, "info", {}).get("device", "cpu")},
            "frames": len(g.nodes), "soft": len(stitcher.soft), "flags": len(stitcher.flags),
            "acceptance": acceptance(g.stats, stitcher.flags),
            "objects": stitcher.registry.stats() if getattr(stitcher, "registry", None) else None}

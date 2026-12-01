@@ -64,6 +64,7 @@ class TiledCanvas:
         self.gain = {}                             # key -> scalar
         self.soft = set()                          # frames taken only where nothing else covers
         self.registry = registry                   # objects.Registry or None
+        self.gpu = None                            # gpu.render.GpuRender: tiles drawn on the card
         self.origin = None                         # (X0, Y1)
         self.tiles = {}                            # (level, ti, tj) -> (rgb uint8 HxWx3, owner int, cover)
         self.dirty = set()
@@ -137,6 +138,10 @@ class TiledCanvas:
         return du + (self.w - 1) / 2, dv + (self.h - 1) / 2, du, dv
 
     def render_tile(self, ti, tj):
+        if self.gpu is not None:
+            rgb, own, cover = self.gpu.render(self, ti, tj)
+            self.tiles[(0, ti, tj)] = (rgb, own, cover)
+            return rgb, own, cover
         T = self.tile
         jj, ii = np.mgrid[0:T, 0:T].astype(np.float64)
         X = self.origin[0] + (ti * T + ii + 0.5) * self.s

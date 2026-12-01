@@ -75,6 +75,25 @@ def main(pairs=8, frames_interval_s=0.25):
     print(f"shift error: median {np.median(err):.4f} px, max {np.max(err):.4f} px; accepted {sum(r[2].ok for r in res)}/{pairs}")
     for dt in (0.1, 0.25, 0.5):
         print(f"a frame every {dt:.2f} s: {m.pairs_budget(dt, 2)} partners per frame fit")
+    # what a frame goes through before matching, and drawing one map tile (all on the card)
+    from .frameprep import FramePrep
+    P = FramePrep(dev)
+    raw = np.clip(a, 0, 4095).astype(np.uint16)
+    def tm(f, n=5):
+        f()
+        sync()
+        t = time.perf_counter()
+        for _ in range(n):
+            f()
+        sync()
+        return (time.perf_counter() - t) / n * 1000
+    g = P.grey(P.upload(raw), "bayer_rg16")
+    print("per frame, before matching:")
+    print(f"  upload + Bayer -> grey + flat       {tm(lambda: P.grey(P.upload(raw), 'bayer_rg16')):8.1f} ms")
+    print(f"  exposure stats + eighth-size grey   {tm(lambda: (P.stats(g, 12), P.small(g))):8.1f} ms")
+    print(f"  object masks                        {tm(lambda: P.object_masks(g, 0.044)):8.1f} ms")
+    print(f"  cross candidates                    {tm(lambda: P.cross_candidates(g, 0.044)):8.1f} ms")
+    print(f"  map colour (half resolution)        {tm(lambda: P.colour(P.upload(raw), 'bayer_rg16', 12)):8.1f} ms")
     if dev.type == "cuda":
         print(f"VRAM peak {torch.cuda.max_memory_allocated(dev) / 2 ** 20:.0f} MB")
 

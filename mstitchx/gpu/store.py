@@ -76,7 +76,11 @@ class FrameStore:
         if self.load is None:
             raise KeyError(f"frame {key} is no longer on the card and cannot be read back")
         self.reloads += 1
-        b, _ = self.put(key, self.load(key))
+        img = self.load(key)
+        if isinstance(img, np.ndarray):
+            b, _ = self.put(key, img)
+        else:
+            b, _ = self.put(key, None, raw=img)
         return b
 
     def __contains__(self, key):
