@@ -316,7 +316,10 @@ class OnlineStitcher:
         zmin = 0.6 * float(np.percentile(allz, 90)) if allz else 0.0
         sight = [(g.index[k], np.asarray(c[:2], float)) for k, cs in self.cross_seen.items() if k in g.index
                  for c in cs if c[2] >= zmin]
-        if not sight:
+        # semi-automatic: the crosses steer the frames only on the lattice the operator gave (2 crosses signed in
+        # MControl: stage_to_drawing). A lattice guessed from the crosses alone can lock onto the wrong spacing or
+        # numbering and pull frames aside; without the operator's lattice crosses are only objects on the map
+        if not sight or self.lattice.A is None:
             g.cross = []
             return
         P = np.array([g.nodes[i].x + self.M @ (u - c0) for i, u in sight])

@@ -32,6 +32,7 @@ def main(argv=None):
     s.add_argument("--passes", type=int, default=1)
     s.add_argument("--drop", type=float, default=0.02)
     s.add_argument("--seed", type=int, default=1)
+    s.add_argument("--unmarked", action="store_true", help="no crosses signed by the operator: no lattice")
     r = sub.add_parser("run", help="replay a recording through the live stitcher, save the panorama and a report")
     r.add_argument("rec", type=Path)
     r.add_argument("--out", type=Path, required=True)
@@ -78,7 +79,7 @@ def main(argv=None):
     if a.cmd == "sim":
         from .sim import record
         record(a.out, area=tuple(a.area), col_steps=a.col_steps, row_steps=a.row_steps, drop=a.drop, seed=a.seed,
-               one_way=a.one_way, passes=a.passes)
+               one_way=a.one_way, passes=a.passes, marked=not a.unmarked)
         print(f"recorded -> {a.out}")
     elif a.cmd == "run":
         from . import report

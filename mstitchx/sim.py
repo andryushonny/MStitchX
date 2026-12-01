@@ -165,9 +165,10 @@ def frame_of(world: World, cam: Camera, centre_um, rng, soft: bool = False) -> n
 
 def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stage: StageModel | None = None,
            col_steps: int = 1, row_steps: int = 4, drop: float = 0.02, soft: float = 0.02, seed: int = 1,
-           one_way: bool = False, passes: int = 1, world: World | None = None):
+           one_way: bool = False, passes: int = 1, world: World | None = None, marked: bool = True):
     """A snake over `area` (x0, y0, x1, y1 um) on the motor grid (col_steps, row_steps motor steps apart),
-    written as a recording. Returns (folder, world)."""
+    written as a recording. Returns (folder, world). `marked`: the operator has signed 2 crosses in MControl, so
+    the session carries the lattice (stage -> drawing) as two hand-placed crosses give it: ~0.5 um and 0.1 deg off."""
     cam = cam or Camera()
     stage = stage or StageModel()
     rng = np.random.default_rng(seed)
@@ -186,6 +187,11 @@ def record(folder, area=(0.0, 0.0, 160.0, 60.0), cam: Camera | None = None, stag
                "plan": {"area": list(area), "col_step_um": plan.col_step, "row_step_um": plan.row_step,
                         "one_way": one_way, "passes": passes},
                "source": "mstitchx.sim", "seed": seed}
+    if marked:
+        th = np.deg2rad(0.1)
+        c_, s_ = np.cos(th), np.sin(th)
+        session["drawing"].update({"origin": [0.0, 0.0], "cross_offset": [0.0, 0.0],
+                                   "stage_to_drawing": [[c_, -s_, 0.4], [s_, c_, -0.3]]})
     wr = Writer(folder, session)
     t = 0
     fid = 0

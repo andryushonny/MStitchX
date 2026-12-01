@@ -194,7 +194,8 @@ def held_out(node) -> bool:
 
 class Lattice:
     """Which node of the drawing each cross is. design: MControl's drawing.json (origin, pitch, cross_offset,
-    stage_to_drawing when the sample's lattice is known), or {} (the lattice from the crosses themselves).
+    stage_to_drawing once the operator has signed 2 crosses). Without stage_to_drawing the crosses are not used
+    as the ruler (online.py); the self-estimate below is left for tools that ask for it.
 
     nodes(P) -> per cross (node (i, j) or None, Dq): Dq is the node's design place turned into the stage's
     orientation (the graph fits P = O + S Dq, S a small turn and scale)."""
@@ -214,6 +215,7 @@ class Lattice:
         self.O0 = None                       # self-estimated: the first cross, basis e (2x2, columns)
         self.e = None
         self.numbering = "lattice" if self.A is not None else "provisional"
+        self.reach_um = float(d.get("reach_um", 4.0))
 
     def _estimate(self, P):
         """pitch and angle from the crosses' nearest-neighbour vectors"""
@@ -248,7 +250,9 @@ class Lattice:
             Dap = P @ self.A[:, :2].T + self.A[:, 2]
             n = np.round((Dap - self.origin - self.offset) / self.pitch) + 1
             D = self.origin + (n - 1) * self.pitch + self.offset
-            far = np.hypot(*(Dap - D).T) > 0.25 * np.nanmin(self.pitch)
+            # near its node only (the arms are 5 um, the numbers about 10 um off): the operator's lattice is good
+            # to a few um over the scan
+            far = np.hypot(*(Dap - D).T) > min(0.25 * np.nanmin(self.pitch), self.reach_um)
             Dq = D @ self.Ainv.T
             for k in range(len(P)):
                 out.append((None, None) if far[k] else ((int(n[k, 0]), int(n[k, 1])), Dq[k]))

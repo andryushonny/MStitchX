@@ -39,7 +39,7 @@ def acceptance(g: dict, flags) -> dict:
         if cr.get("scale_ppm_vs_drawing") is not None:
             checks.append(("scale vs the drawing within 300 ppm", abs(cr["scale_ppm_vs_drawing"]) <= 300, cr["scale_ppm_vs_drawing"]))
     else:
-        checks.append(("crosses on a lattice (the ruler)", False, "no lattice: too few crosses"))
+        checks.append(("crosses on a lattice (the ruler)", False, "no lattice: sign 2 crosses on a map in MControl"))
     for k, c in (g.get("cycles") or {}).items():
         checks.append((f"{k} cycles: pairs as good as they say (sigma scale <= 2)", c["sigma_scale"] <= 2.0, c["sigma_scale"]))
     stage_only = sum("stage alone" in w for _, w in flags)
