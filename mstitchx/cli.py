@@ -55,6 +55,9 @@ def main(argv=None):
     ex.add_argument("--matcher", default="neural")
     ex.add_argument("--profile", type=Path, default=None)
     ex.add_argument("--out", type=Path, required=True)
+    rp = sub.add_parser("repeat", help="two scans of the same place: how far they disagree on the sample's own marks")
+    rp.add_argument("run_a", type=Path)
+    rp.add_argument("run_b", type=Path)
     tm = sub.add_parser("to-mcontrol", help="a recording written as a MControl scan folder (for MStitch)")
     tm.add_argument("rec", type=Path)
     tm.add_argument("out", type=Path)
@@ -112,6 +115,8 @@ def main(argv=None):
         (a.out / "report.json").write_text(json.dumps(rep, indent=1, default=float))
         from .slice import save_poses
         save_poses(st, a.out / "poses.json")
+        from .explain import report as explain_report
+        explain_report(st, a.out / "explain")
         print(report.text(rep))
         print(f"{rep['frames_per_s']} frames/s -> {a.out}")
     elif a.cmd == "slice":
@@ -121,6 +126,9 @@ def main(argv=None):
         from .explain import explain_pairs
         for p, mt in explain_pairs(a.rec, [tuple(x) for x in a.pair], a.matcher, a.out, a.profile):
             print(p, "accepted" if mt.ok else "rejected", np.round(mt.d, 3).tolist())
+    elif a.cmd == "repeat":
+        from .repeat import compare as rcompare
+        print(json.dumps(rcompare(a.run_a, a.run_b), indent=1))
     elif a.cmd == "to-mcontrol":
         from .compare import to_mcontrol
         print(to_mcontrol(a.rec, a.out))

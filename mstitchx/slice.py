@@ -30,8 +30,29 @@ from .record import Recording
 
 def save_poses(stitcher, path):
     g = stitcher.graph
+    # the crosses (one place per node: the mean of its sightings) and the objects (centre, size, owner frame):
+    # what `mstitchx repeat` compares between two scans of the same place
+    crosses = {}
+    c0 = np.array([(stitcher.w - 1) / 2, (stitcher.h - 1) / 2])
+    for k, u, D, held, node in g.cross:
+        crosses.setdefault(tuple(node), []).append(g.nodes[k].x + g.M @ (np.asarray(u) - c0))
+    objs = []
+    reg = getattr(stitcher, "registry", None)
+    if reg is not None:
+        for grp in reg.groups:
+            b = grp.box
+            cen = [float((b[0] + b[2]) / 2), float((b[1] + b[3]) / 2)]
+            if grp.owner is not None and grp.owner[0] in g.index:
+                o = reg.per_frame[grp.owner[0]][grp.owner[1]]
+                cen = (g.nodes[g.index[grp.owner[0]]].x + g.M @ (np.asarray(o.centre) - c0)).tolist()
+            objs.append({"centre_um": cen,
+                         "size_um": [float(b[2] - b[0]), float(b[3] - b[1])], "whole": grp.owner is not None,
+                         "owner": None if grp.owner is None else int(grp.owner[0]), "seen": len(grp.members)})
     out = {"M": g.M.tolist(), "w": stitcher.w, "h": stitcher.h, "backlash_um": g.B.T.tolist(),
-           "flat": None,
+           "flat": None, "lattice": g.lat.tolist() if g.lat_on else None,
+           "numbering": getattr(getattr(stitcher, "lattice", None), "numbering", None),
+           "crosses": [{"node": list(n), "um": np.mean(v, 0).tolist(), "seen": len(v)} for n, v in crosses.items()],
+           "objects": objs,
            "frames": [{"id": n.key, "x": n.x.tolist(), "s": n.s.tolist(), "t": n.t, "row": n.row, "pass": n.pas,
                        "approach": list(n.approach)} for n in g.nodes]}
     Path(path).write_text(json.dumps(out))

@@ -120,10 +120,10 @@ class Recording:
     events: list = field(default_factory=list)
 
     @classmethod
-    def open(cls, folder, profile=None, sigma_um: float | None = None) -> "Recording":
+    def open(cls, folder, profile=None, sigma_um: float | None = None, matrix=None) -> "Recording":
         folder = Path(folder)
         if not (folder / "session.json").exists() and any(folder.glob("r*_c*.json")):
-            return cls.from_mcontrol(folder, profile, sigma_um)
+            return cls.from_mcontrol(folder, profile, sigma_um, matrix)
         ses = json.loads((folder / "session.json").read_text())
 
         def lines(name):
@@ -133,7 +133,7 @@ class Recording:
         return cls(folder, ses, fr, lines("telemetry.jsonl"), lines("events.jsonl"))
 
     @classmethod
-    def from_mcontrol(cls, folder, profile=None, sigma_um: float | None = None) -> "Recording":
+    def from_mcontrol(cls, folder, profile=None, sigma_um: float | None = None, matrix=None) -> "Recording":
         """A scan MControl already made (any version, MStitch or MStitchX): its folder of r<row>_c<col>.npy +
         .json frames, read as a recording, nothing copied. The camera's matrix from the profile.json MControl
         wrote beside the frames for MStitch (or `profile`: an MStitch / MControl profile with "m", px per um);
@@ -143,10 +143,13 @@ class Recording:
         folder = Path(folder)
         prof_path = Path(profile) if profile else next((p for p in (folder / "profile.json", folder.parent / "profile.json")
                                                         if p.exists()), None)
-        if prof_path is None:
+        if prof_path is None and matrix is not None:
+            prof = {"m": np.linalg.inv(np.asarray(matrix, float)).ravel().tolist()}
+        elif prof_path is None:
             raise FileNotFoundError(f"{folder}: no profile.json beside the frames: give the objective's profile "
                                     f"(--profile path/to/profile.json, with its \"m\")")
-        prof = json.loads(Path(prof_path).read_text())
+        else:
+            prof = json.loads(Path(prof_path).read_text())
         m = np.asarray(prof["m"], float).reshape(2, 2)          # px per um
         frames = []
         for jp in sorted(folder.glob("r*_c*.json")):

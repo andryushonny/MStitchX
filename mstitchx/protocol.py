@@ -123,7 +123,34 @@ class Server:
             (out / "mstitchx_report.json").write_text(json.dumps(rep, indent=1, default=float))
             from .slice import save_poses
             save_poses(self.st, out / "mstitchx_poses.json")
+            try:
+                from .explain import report as explain_report
+                explain_report(self.st, out / "explain")
+            except Exception as e:
+                self.send({"type": "log", "msg": f"explain pictures not made: {e}"})
             self.send({"type": "result", "map": str(out), "report": rep})
+        elif t == "load":
+            # a map MStitchX made before, for the live camera: its frames (MControl's scan folder) and poses
+            from .live import Live
+            self.live = Live(msg["rec"], msg["map"], msg.get("matcher", "neural"), msg.get("profile"))
+            self.send({"type": "loaded", "map": msg["map"], "frames": len(self.live.keys),
+                       "matcher": getattr(self.live.matcher, "name", "?")})
+        elif t == "live":
+            # the camera's picture now: where it is on the map
+            live = getattr(self, "live", None)
+            if live is None and self.st is not None and self.args.get("out"):
+                out = Path(self.args["out"])
+                if (out / "mstitchx_poses.json").exists():
+                    from .live import Live
+                    live = self.live = Live(self.args["rec"], out, getattr(self.st.matcher, "name", "neural").split("@")[0])
+            if live is None:
+                self.send({"type": "live", "ok": False, "why": "no map loaded", "seq": msg.get("meta", {}).get("seq")})
+                return
+            meta = dict(msg.get("meta", {}))
+            f = Frame(-1, meta, path=Path(msg["path"]))
+            r = live.register(f.image(keep=False), meta.get("xyz_um", [0, 0])[:2])
+            r["seq"] = meta.get("seq")
+            self.send({"type": "live", **r})
         elif t == "response":
             pass                                     # answers to our requests: logged by MControl
         elif t == "set":

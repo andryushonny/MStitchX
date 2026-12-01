@@ -496,6 +496,17 @@ class OnlineStitcher:
         for fut in self.obj_jobs.values():
             fut.result()
         st = self.solve()           # a second pass with the disowned pairs settled; every frame's objects in
+        # an object no frame saw whole (cut by every frame's edge) but small enough for one: a frame centred on it
+        half = np.abs(self.M) @ np.array([self.w, self.h]) / 2
+        for grp in self.registry.groups:
+            if grp.owner is not None:
+                continue
+            b = grp.box
+            if b[2] - b[0] > 1.6 * half[0] or b[3] - b[1] > 1.6 * half[1]:
+                continue                                  # larger than a frame holds: cut by seams as usual
+            c = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+            self.requests.append(("reshoot", {"region": [c[0] - half[0], c[1] - half[1], c[0] + half[0], c[1] + half[1]],
+                                              "why": "an object never whole in a frame: one centred on it"}))
         flagged = {k for k, _ in self.flags}
         for k in self.unheld():
             if k not in flagged:

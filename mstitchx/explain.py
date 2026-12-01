@@ -120,3 +120,51 @@ def explain_pairs(rec_dir, pairs, matcher="neural", out=None, profile=None):
         img.save(p)
         outs.append((p, mt))
     return outs
+
+
+def report(stitcher, out, n: int = 24):
+    """At the end of a stitch: pictures of the pairs most worth a look (rejected across rows, doubtful, the
+    largest residuals among the accepted) and an index.html to page through them, worst first."""
+    from html import escape
+    g = stitcher.graph
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    pick = sorted(g.edges, key=lambda e: (e.state == "ok", -(e.resid_px if np.isfinite(e.resid_px) else 0.0)))
+    pick = [e for e in pick if e.state != "ok" or (np.isfinite(e.resid_px) and e.resid_px > 0.05)][:n]
+    m = stitcher.matcher
+    rows = []
+    if hasattr(m, "keep_corr"):
+        m.keep_corr = True
+    for e in pick:
+        ka, kb = g.nodes[e.a].key, g.nodes[e.b].key
+        try:
+            A, B = stitcher._grey(ka), stitcher._grey(kb)
+            prior = stitcher.Minv @ (g.nodes[e.b].x - g.nodes[e.a].x)
+            rad = stitcher.radius_px
+            if hasattr(m, "match_many"):
+                m.add_frame(ka, A)
+                m.add_frame(kb, B)
+                (_, _, mt, _), = m.match_many([(ka, kb, e.kind, prior, rad)])
+                corr = m.corr.get((ka, kb))
+            else:
+                mt, corr = m.match(A, B, prior, rad), None
+            img = picture(A, B, mt.d, mt, corr, title=f"frames {ka} -> {kb} ({e.kind}): in the graph {e.state}"
+                                                     f"{', ' + e.why if e.why else ''}; residual {e.resid_px:.3f} px")
+            name = f"pair_{ka}_{kb}.png"
+            img.save(out / name)
+            rows.append((name, ka, kb, e))
+        except Exception as ex:                         # a picture that cannot be made never stops a stitch
+            rows.append((None, ka, kb, e, f"{type(ex).__name__}: {ex}"))
+    if hasattr(m, "keep_corr"):
+        m.keep_corr = False
+        m.corr.clear()
+    h = ["<!doctype html><meta charset=utf-8><title>MStitchX: pairs worth a look</title>",
+         "<style>body{background:#111;color:#ddd;font:13px monospace}img{max-width:100%;border:1px solid #333}</style>",
+         "<h2>Pairs worth a look, worst first</h2><p>green lines: network correspondences that agree with the measured "
+         "shift; red: that do not. Bottom: the overlap at the shift as a checkerboard, and |A - B|.</p>"]
+    for r in rows:
+        name, ka, kb, e = r[:4]
+        h.append(f"<h3>{ka} &rarr; {kb}: {escape(e.kind)}, {escape(e.state)} {escape(e.why or '')}</h3>")
+        h.append(f"<img src='{name}'>" if name else f"<p>no picture: {escape(r[4])}</p>")
+    (out / "index.html").write_text("\n".join(h))
+    return out

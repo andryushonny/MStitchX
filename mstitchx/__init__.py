@@ -8,4 +8,4 @@ Modules: record (frames + telemetry on disk), sim (a simulated stage, camera and
 speed limits), match (phase correlation; XFeat + LighterGlue), graph (the XY pose graph), canvas (tiled
 preview), online (the live loop), report (accuracy against truth or control points), protocol (talking to
 MControl both ways)."""
-__version__ = "0.2.2"
+__version__ = "0.3.0"

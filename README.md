@@ -36,6 +36,8 @@ python -m mstitchx.bench rec neural pc-gpu pc # the same recording through sever
 mstitchx run C:\...\scans\<selection> --out out   # a scan MControl already made (r000_c000.npy + .json + profile.json)
 mstitchx to-mcontrol rec scan && python -m mstitch stitch scan --profile scan/profile.json --mode quality --out ms
 mstitchx compare rec --scan scan --mstitch ms --mstitchx out   # MStitch and MStitchX against the truth
+mstitchx explain rec --pair 5 6 --out pair.png     # why two frames were put where they are (green lines)
+mstitchx repeat runA runB                          # two scans of one place: how far they disagree
 mstitchx budget --fov 57 43 --umpp 0.044 --exp-ms 20 --fps 30   # what a continuous row asks of the hardware
 ```
 
@@ -52,6 +54,10 @@ For XFeat without network at run time: clone `verlab/accelerated_features` and s
 | `match/` | one interface and the acceptance rules: `PhaseCorr` (CPU baseline, MIST/ASHLAR-style); `get("neural" / "pc-gpu" / "pc")` |
 | `gpu/` | the card: frame store (VRAM budget), batched phase correlation / NCC / Gauss-Newton / patches, XFeat + LighterGlue, tracks, `mstitchx gpu` benchmark |
 | `graph.py` | the XY pose graph: robust (Cauchy) least squares, stage prior, backlash per axis, keypoint tracks as landmarks, rejections, islands; solved on the card when there is one |
+| `objects.py` | objects (crosses, crystals, dirt) per frame; one registry; each object drawn whole from the frame that sees it best |
+| `crosses.py` | the crosses' detector (from MStitch 0.9) and lattice: crosses hold the frames, one in five held out to measure the map |
+| `live.py` | the live camera placed on a map: MControl draws the camera's rectangle where the picture is |
+| `explain.py`, `repeat.py` | pictures of the pairs worth a look; two scans of one place compared |
 | `slice.py` | the (x, y, t) volume: frames flowing in over their neighbours in time, x-t / y-t cuts, the frames' disagreement map |
 | `online.py` | the live loop: flat field, pairs, incremental solve, preview, flags for reshoot |
 | `canvas.py` | tiled panorama, provenance of every pixel, MStitch-compatible map for MControl |
