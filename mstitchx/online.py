@@ -67,7 +67,7 @@ def _fine_ratio(A, B, d) -> float:
 
 class OnlineStitcher:
     def __init__(self, session: dict, matcher, k_back=(1, 2, 4), cross_max: int = 3, min_overlap: float = 0.2,
-                 solve_every: int = 20, threads: int = 4, preview_tiles: int = 8, sharp_drop: float = 0.6,
+                 solve_every: int = 5, threads: int = 4, preview_tiles: int = 8, sharp_drop: float = 0.6,
                  radius_um: float | None = None, canvas: bool = True, flat_frames: int = 24):
         cam = session["camera"]
         self.M = np.asarray(cam["matrix"], float)
@@ -540,7 +540,9 @@ class OnlineStitcher:
         if self.canvas is not None:
             self.canvas.set_frame(key, None, node.x, soft=key in self.soft[-1:])
         self.n += 1
-        if self.n % self.solve_every == 0:
+        # small portions: the frames solved every few as they come (a whole solve grows with the map, so further
+        # apart on a big one: about 20 solves over each stretch), and the end has only a short warm pass left
+        if self.n % max(self.solve_every, self.n // 20) == 0:
             self.solve()
         if self.canvas is not None:
             tr = time.perf_counter()
@@ -568,7 +570,16 @@ class OnlineStitcher:
         n = self.matcher.pairs_budget(self.dt, essential)
         take = [c for c in cands if c[3]] + [c for c in cands if not c[3]][:max(0, n - essential)]
         jobs = [(c[0], key, c[1], c[2], self._radius(self.graph.nodes[self.graph.index[c[0]]], node)) for c in take]
-        results = self.matcher.match_many(jobs)
+        try:
+            results = self.matcher.match_many(jobs)
+        except RuntimeError as e:
+            # out of memory on the card (another stitch shares it): fewer frames kept on it, the cache freed, again
+            if "out of memory" not in str(e).lower():
+                raise
+            import torch
+            self.matcher.store.shrink(0.5)
+            torch.cuda.empty_cache()
+            results = self.matcher.match_many(jobs)
         for tr, k, u in self.matcher.take_obs():
             self.graph.add_obs(tr, k, u)
         self.t_match += time.perf_counter() - t

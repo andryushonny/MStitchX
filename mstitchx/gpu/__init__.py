@@ -57,5 +57,8 @@ def budget(dev, share: float = 0.55) -> int:
     import torch
     if dev.type != "cuda":
         return int(float(os.environ.get("MSTITCHX_CPU_STORE_GB", "4")) * 2 ** 30)
+    # two stitches may share the card (MControl runs one on the card while the other is on the processor):
+    # MSTITCHX_VRAM_SHARE then gives each its part
+    share = float(os.environ.get("MSTITCHX_VRAM_SHARE", share))
     free, _ = torch.cuda.mem_get_info(dev)
     return int(free * share)

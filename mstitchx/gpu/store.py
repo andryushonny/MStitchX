@@ -70,6 +70,13 @@ class FrameStore:
             _, old = self.bp.popitem(last=False)
             self.used -= old.numel() * 4
 
+    def shrink(self, keep: float = 0.5):
+        """the card ran short (another stitch on it): keep only the newest part of the frames, smaller budget"""
+        self.budget = int(self.budget * keep)
+        while self.used > self.budget and len(self.bp) > 2:
+            _, old = self.bp.popitem(last=False)
+            self.used -= old.numel() * 4
+
     def get(self, key):
         b = self.bp.get(key)
         if b is not None:
