@@ -114,8 +114,10 @@ class Server:
                 self.worker.join()
                 self.worker = None
             from . import report
+            self.send({"type": "status", "stage": "solving", "frames": len(self.st.graph.nodes)})
             st = self.st.finish()
             self._flags()
+            self.send({"type": "status", "stage": "map", "frames": len(self.st.graph.nodes)})
             out = Path(self.args["out"])
             if self.st.canvas is not None:
                 self.st.canvas.save(out, doubt=[[k, why] for k, why in self.st.flags], extra=report.manifest_extra(self.st))
@@ -123,6 +125,7 @@ class Server:
             (out / "mstitchx_report.json").write_text(json.dumps(rep, indent=1, default=float))
             from .slice import save_poses
             save_poses(self.st, out / "mstitchx_poses.json")
+            self.send({"type": "status", "stage": "explain", "frames": len(self.st.graph.nodes)})
             try:
                 from .explain import report as explain_report
                 explain_report(self.st, out / "explain")
@@ -174,10 +177,10 @@ class Server:
                 continue
             self._flags()
             done = len(self.st.graph.nodes)
-            if done % 10 == 0:
+            if done % 5 == 0:
                 g = self.st.graph
                 m = self.st.matcher
-                self.send({"type": "status", "frames": done, "behind": self.q.qsize(),
+                self.send({"type": "status", "stage": "frames", "frames": done, "behind": self.q.qsize(),
                            "pairs_ok": sum(e.state == "ok" for e in g.edges), "islands": g.stats.get("islands"),
                            "backlash_um": g.stats.get("backlash_um"), "backlash_um_by_axis": g.stats.get("backlash_um_by_axis"),
                            "tracks": g.stats.get("tracks"), "frame_interval_s": self.st.dt,

@@ -39,6 +39,8 @@ class FrameStore:
     def upload(self, img: np.ndarray):
         """numpy grey -> float32 on the device (pinned + non_blocking on CUDA)"""
         torch = self.torch
+        if torch.is_tensor(img):                    # already on the card (prepared there)
+            return img.to(self.dev).float()
         t = torch.from_numpy(np.ascontiguousarray(img, np.float32))
         if self.dev.type == "cuda":
             t = t.pin_memory().to(self.dev, non_blocking=True)

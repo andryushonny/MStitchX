@@ -139,6 +139,8 @@ def report(stitcher, out, n: int = 24):
         ka, kb = g.nodes[e.a].key, g.nodes[e.b].key
         try:
             A, B = stitcher._grey(ka), stitcher._grey(kb)
+            A = A.cpu().numpy() if hasattr(A, "cpu") else A          # the picture is drawn on the CPU
+            B = B.cpu().numpy() if hasattr(B, "cpu") else B
             prior = stitcher.Minv @ (g.nodes[e.b].x - g.nodes[e.a].x)
             rad = stitcher.radius_px
             if hasattr(m, "match_many"):

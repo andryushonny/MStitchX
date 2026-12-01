@@ -73,9 +73,13 @@ class GpuMatcher:
         return now
 
     # --- frames
-    def add_frame(self, key, img: np.ndarray):
+    def add_frame(self, key, img):
+        """img: numpy, or a tensor already on the card (FramePrep)"""
         t = time.perf_counter()
-        b, g = self.store.put(key, img)
+        if self.torch.is_tensor(img):
+            b, g = self.store.put(key, None, raw=img.to(self.dev).float())
+        else:
+            b, g = self.store.put(key, img)
         if self.neural is not None:
             self.neural.features(key, g)
         if self.dev.type == "cuda":
