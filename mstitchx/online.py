@@ -238,16 +238,20 @@ class OnlineStitcher:
             med = float(np.median(img[::4, ::4]))
         exp_ms = float(meta.get("exp_us", 20000.0)) / 1000.0
         want = None
-        if sat > 0.005:
-            want = ("down", round(exp_ms * 0.7, 3), f"{sat * 100:.1f} % of pixels saturated")
-        elif med < 0.06 * top:
-            want = ("up", round(exp_ms * 1.5, 3), f"median {med / top * 100:.1f} % of the range")
-        if want and getattr(self, "_exp_asked", None) != want[0]:
-            self._exp_asked = want[0]
+        if sat > 0.02:
+            want = ("down", round(exp_ms * 0.8, 3), f"{sat * 100:.1f} % of pixels saturated")
+        elif med < 0.03 * top:
+            want = ("up", round(exp_ms * 1.25, 3), f"median {med / top * 100:.1f} % of the range")
+        # gently: only after 10 frames in a row wrong the same way, 50 frames at least between two asks, at
+        # most 2 asks in a scan and never back the other way (a sample both bright and dark is left alone)
+        st = getattr(self, "_exp", None) or {"run": 0, "dir": None, "last": -10 ** 9, "asked": 0, "first": None}
+        self._exp = st
+        st["run"] = st["run"] + 1 if want and want[0] == st["dir"] else (1 if want else 0)
+        st["dir"] = want[0] if want else None
+        if (want and st["run"] >= 10 and self.n - st["last"] >= 50 and st["asked"] < 2
+                and st["first"] in (None, want[0])):
+            st["last"], st["asked"], st["first"], st["run"] = self.n, st["asked"] + 1, want[0], 0
             self.requests.append(("exposure", {"ms": want[1], "why": f"frame {key}: {want[2]}"}))
-            self.flags.append((key, f"exposure: {want[2]}"))
-        elif not want:
-            self._exp_asked = None
 
     def _colour(self, key):
         """a frame's half-resolution colour, flat-fielded (for the map)"""
