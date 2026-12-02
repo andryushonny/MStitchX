@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mstitchx"
-version = "0.3.7"
+version = "0.4.0"
 description = "Continuous microscope scanning with live stitching for metrology: snake scans, learned and classical matchers, robust XY pose graph"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -64,6 +64,7 @@ class TiledCanvas:
         self.gain = {}                             # key -> scalar
         self.soft = set()                          # frames taken only where nothing else covers
         self.registry = registry                   # objects.Registry or None
+        self.grey = False                          # a draft: saved as grey (one channel), a third of the room
         self.gpu = None                            # gpu.render.GpuRender: tiles drawn on the card
         self.origin = None                         # (X0, Y1)
         self.tiles = {}                            # (level, ti, tj) -> (rgb uint8 HxWx3, owner int, cover)
@@ -246,10 +247,16 @@ class TiledCanvas:
             rgb, own, cov = self.tiles[(0, ti, tj)]
             if (own < 0).all():
                 continue
-            rgba = np.dstack([rgb, np.where(own >= 0, 255, 0).astype(np.uint8)])
+            alpha = np.where(own >= 0, 255, 0).astype(np.uint8)
             name = f"tiles/{tj - tj0}_{ti - ti0}.png"
-            Image.fromarray(rgba, "RGBA").save(folder / name)
-            np.save(folder / f"tiles/{tj - tj0}_{ti - ti0}.owner.npy", own.astype(np.int64))
+            if self.grey:
+                lum = np.clip(np.round(rgb.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)), 1, 255).astype(np.uint8)
+                Image.fromarray(np.dstack([lum, alpha]), "LA").save(folder / name, optimize=False, compress_level=6)
+            else:
+                Image.fromarray(np.dstack([rgb, alpha]), "RGBA").save(folder / name, compress_level=6)
+            # the frame each pixel came from, compressed (whole patches of one frame: some 100 times smaller; the
+            # plain int64 array was 1 MB a tile, more than the picture itself)
+            np.savez_compressed(folder / f"tiles/{tj - tj0}_{ti - ti0}.owner.npz", owner=own.astype(np.int32))
             names.append({"file": name, "x": (ti - ti0) * self.tile, "y": (tj - tj0) * self.tile})
         X0 = self.origin[0] + ti0 * self.tile * self.s
         Y1 = self.origin[1] - tj0 * self.tile * self.s
@@ -257,7 +264,8 @@ class TiledCanvas:
         man = {"size": [W, H], "level": 1, "origin": [0.0, 0.0], "um_per_px": self.s,
                # MStitch's convention: the matrix takes pixel k's centre at k (here that centre is X0 + (k + 1/2) s)
                "stage_from_px": [[self.s, 0.0, X0 + 0.5 * self.s], [0.0, -self.s, Y1 - 0.5 * self.s]], "tile": self.tile, "tiles": names,
-               "made_by": "mstitchx", "one_frame_per_pixel": True, "colour": "sensor RGB, flat-fielded, gain per frame",
+               "made_by": "mstitchx", "one_frame_per_pixel": True,
+               "colour": "grey (draft)" if self.grey else "sensor RGB, flat-fielded, gain per frame", "grey": bool(self.grey),
                "seams": "objects whole from one frame; elsewhere the nearest frame centre"}
         if self.registry is not None:
             man["objects"] = self.registry.stats()

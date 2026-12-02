@@ -111,6 +111,10 @@ class OnlineStitcher:
         self.cross_seen = {}           # key -> [(u, v)] cross centres in the frame (px)
         self.graph.design_scale = self.lattice.design_scale()
         self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s, load=self._colour, registry=self.registry) if canvas else None
+        # a draft (phase correlation, an overview): the map in grey
+        self.draft = bool(session.get("draft"))
+        if self.canvas is not None:
+            self.canvas.grey = self.draft
         self.prep = None
         if self.engine and getattr(matcher, "store", None) is not None:
             # the card does everything to a frame before matching it (and draws the map): the CPU reads files,
@@ -538,6 +542,7 @@ class OnlineStitcher:
             self.graph.wh = (self.w, self.h)
             if self.canvas is not None and not self.canvas.frames:
                 self.canvas = TiledCanvas(self.M, (self.h, self.w), self.s, load=self._colour, registry=self.registry)
+                self.canvas.grey = self.draft
                 self._canvas_gpu()
         self.stage_of[frame.id] = np.asarray(m["xyz_um"][:2], float)
         self.frames[key] = frame

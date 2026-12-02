@@ -73,6 +73,8 @@ def main(argv=None):
     b.add_argument("--exp-ms", type=float, required=True)
     b.add_argument("--fps", type=float, required=True)
     b.add_argument("--overlap", type=float, nargs=2, default=[0.5, 0.5])
+    rr = sub.add_parser("rerender", help="a map drawn again with the frames where MControl's editor put them")
+    rr.add_argument("frames"); rr.add_argument("map")
     sub.add_parser("serve", help="MControl's channel (JSON lines on stdin/stdout)")
     a = ap.parse_args(argv)
 
@@ -144,6 +146,9 @@ def main(argv=None):
     elif a.cmd == "budget":
         from .plan import continuous_budget
         print(json.dumps(continuous_budget(a.fov, a.umpp, a.exp_ms / 1000, a.fps, a.overlap), indent=1))
+    elif a.cmd == "rerender":
+        from .rerender import rerender
+        print(rerender(a.frames, a.map))
     elif a.cmd == "serve":
         from .protocol import serve
         serve(sys.stdin, sys.stdout)
